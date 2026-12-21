@@ -346,13 +346,14 @@ private fun AnimatedLyricLineText(
 ) {
   AnimatedContent(
     targetState = text to isLyricActive,
+    contentAlignment = Alignment.CenterStart,
     transitionSpec = {
       val smoothCurve = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
-      (fadeIn(tween(300, delayMillis = 50, easing = FastOutSlowInEasing)) +
-        slideInVertically(tween(340, easing = smoothCurve)) { height -> (height * 0.38f).toInt() } +
-        scaleIn(initialScale = 0.96f, animationSpec = tween(320, easing = smoothCurve))) togetherWith
-        (fadeOut(tween(180, easing = FastOutSlowInEasing)) +
-          slideOutVertically(tween(220, easing = FastOutSlowInEasing)) { height -> -(height * 0.32f).toInt() })
+      (fadeIn(tween(320, delayMillis = 40, easing = FastOutSlowInEasing)) +
+        slideInVertically(tween(380, easing = smoothCurve)) { height -> (height * 0.85f).toInt() } +
+        scaleIn(initialScale = 0.94f, animationSpec = tween(360, easing = smoothCurve))) togetherWith
+        (fadeOut(tween(190, easing = FastOutSlowInEasing)) +
+          slideOutVertically(tween(240, easing = FastOutSlowInEasing)) { height -> -(height * 0.75f).toInt() })
     },
     modifier = modifier.clipToBounds(),
     label = "capsule_synced_lyric_transition"
@@ -366,6 +367,41 @@ private fun AnimatedLyricLineText(
       modifier = if (lyricMode) Modifier.testTag("capsule_synced_lyric_text") else Modifier
     )
   }
+}
+
+/**
+ * Self-contained leaf composable that observes [SyncedLyricsManager.currentLyricLine]
+ * locally so lyric line updates never recompose the root DynamicCapsuleView.
+ */
+@Composable
+private fun LiveSyncedLyricSubtitle(
+  enabled: Boolean,
+  fallbackText: String,
+  overrideText: String? = null,
+  overrideColor: Color? = null,
+  normalColor: Color,
+  lyricColor: Color,
+  fontSize: TextUnit,
+  normalFontWeight: FontWeight = FontWeight.Normal,
+  overrideFontWeight: FontWeight = FontWeight.SemiBold,
+  modifier: Modifier = Modifier
+) {
+  val liveLine by SyncedLyricsManager.currentLyricLine.collectAsState()
+  val isAutoHidden by SyncedLyricsManager.isAutoHidden.collectAsState()
+  val activeLyric = if (enabled && !isAutoHidden && overrideText == null) {
+    liveLine?.takeIf { it.isNotBlank() }
+  } else null
+  val displayText = overrideText ?: activeLyric ?: fallbackText
+  val displayNormalColor = overrideColor ?: normalColor
+  AnimatedLyricLineText(
+    text = displayText,
+    isLyricActive = activeLyric != null,
+    normalColor = displayNormalColor,
+    lyricColor = lyricColor,
+    fontSize = fontSize,
+    normalFontWeight = if (overrideText != null) overrideFontWeight else normalFontWeight,
+    modifier = modifier
+  )
 }
 
 internal fun resolveExpandedCapsuleHeightDp(
@@ -462,11 +498,6 @@ fun DynamicCapsuleView(
   val primaryMiniCard = IslandStateManager.resolvePrimaryMiniCard(trackInfo, settings)
   val secondaryMiniCard = IslandStateManager.getSecondaryActiveCard(trackInfo, settings, primaryMiniCard)
   val lyricsConsumerId = remember { "capsule_lyrics_${UUID.randomUUID()}" }
-  val currentLyricLine by SyncedLyricsManager.currentLyricLine.collectAsState()
-  val currentLyricIndex by SyncedLyricsManager.currentLineIndex.collectAsState()
-  val lyricLines by SyncedLyricsManager.lyricsLines.collectAsState()
-  val isLyricsSynced by SyncedLyricsManager.isSynced.collectAsState()
-  val isLyricsLoading by SyncedLyricsManager.isLoading.collectAsState()
   val isLyricsAutoHidden by SyncedLyricsManager.isAutoHidden.collectAsState()
   var isLyricsSheetOpen by remember(isExpanded) { mutableStateOf(false) }
 
@@ -1772,11 +1803,6 @@ fun DynamicCapsuleView(
                 deliveryState = deliveryState,
                 footballState = footballState,
                 prayerState = prayerState,
-                currentLyricLine = if (settings.enableSyncedLyrics && !isLyricsAutoHidden) currentLyricLine else null,
-                lyricsLines = lyricLines,
-                currentLyricIndex = currentLyricIndex,
-                isLyricsSynced = isLyricsSynced,
-                isLyricsLoading = isLyricsLoading,
                 isLyricsAutoHidden = isLyricsAutoHidden || shouldAutoHideLyrics,
                 isLyricsSheetOpen = isLyricsSheetOpen,
                 onLyricsSheetOpenChange = { isLyricsSheetOpen = it },
@@ -1852,7 +1878,6 @@ fun DynamicCapsuleView(
                 deliveryState = deliveryState,
                 footballState = footballState,
                 prayerState = prayerState,
-                currentLyricLine = if (settings.enableSyncedLyrics) currentLyricLine else null,
                 isPostCollapseMusicHold = isPostCollapseMusicHold
               )
             }
@@ -3165,15 +3190,13 @@ fun MediumDynamicContent(
               fontSize = 12.sp,
               fontWeight = FontWeight.Bold
             )
-            val activeLyric = currentLyricLine?.takeIf { settings.enableSyncedLyrics && it.isNotBlank() }
-            val lyricTint = lerp(accentColor, Color.White, 0.55f)
-            AnimatedLyricLineText(
-              text = activeLyric ?: trackInfo.artist,
-              isLyricActive = activeLyric != null,
+            val lyricTint = lerp(accentColor, Color.White, 0.58f)
+            LiveSyncedLyricSubtitle(
+              enabled = settings.enableSyncedLyrics,
+              fallbackText = trackInfo.artist,
               normalColor = TextSecondary,
               lyricColor = lyricTint,
-              fontSize = 10.sp,
-              normalFontWeight = FontWeight.Normal
+              fontSize = 10.sp
             )
           }
         }
@@ -4419,22 +4442,15 @@ fun ExpandedMusicView(
             fontWeight = FontWeight.Bold
           )
           Spacer(modifier = Modifier.height(2.dp))
-          val activeLyric = currentLyricLine?.takeIf { favoriteFeedback == null && it.isNotBlank() }
-          val subtitleText = favoriteFeedback
-            ?: activeLyric
-            ?: (trackInfo?.artist?.takeIf { it.isNotBlank() } ?: "أغاني • جاهز للتشغيل")
-          val subtitleColor = when {
-            favoriteFeedback != null -> Color(0xFFFF6B81)
-            activeLyric != null -> lerp(accentColor, Color.White, 0.55f)
-            else -> TextSecondary
-          }
-          AnimatedLyricLineText(
-            text = subtitleText,
-            isLyricActive = activeLyric != null,
-            normalColor = subtitleColor,
-            lyricColor = subtitleColor,
+          val lyricTint = lerp(accentColor, Color.White, 0.58f)
+          LiveSyncedLyricSubtitle(
+            enabled = enableSyncedLyrics,
+            fallbackText = trackInfo?.artist?.takeIf { it.isNotBlank() } ?: "أغاني • جاهز للتشغيل",
+            overrideText = favoriteFeedback,
+            overrideColor = Color(0xFFFF6B81),
+            normalColor = TextSecondary,
+            lyricColor = lyricTint,
             fontSize = 12.sp,
-            normalFontWeight = if (favoriteFeedback != null) FontWeight.SemiBold else FontWeight.Normal,
             modifier = if (enableSyncedLyrics) {
               Modifier.clickable {
                 onHaptic()
@@ -4522,13 +4538,9 @@ fun ExpandedMusicView(
       when (panel) {
         MusicExpandedPanel.LYRICS -> {
           InteractiveLyricsPanel(
-            lines = lyricsLines,
-            currentLineIndex = currentLyricIndex,
             accentColor = accentColor,
             canSeek = trackInfo?.canSeek ?: true,
-            isAutoHidden = isLyricsAutoHidden,
-            isSynced = isLyricsSynced,
-            isLoading = isLyricsLoading,
+            extraAutoHidden = isLyricsAutoHidden,
             onRetry = onRetryLyrics,
             onSeekToMs = { targetMs -> onSeek(targetMs) },
             onClose = { onLyricsSheetOpenChange(false) },

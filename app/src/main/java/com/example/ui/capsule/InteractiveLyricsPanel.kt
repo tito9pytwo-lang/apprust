@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -43,6 +44,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -69,6 +71,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.media.LyricLine
+import com.example.media.SyncedLyricsManager
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import kotlinx.coroutines.delay
@@ -86,35 +89,50 @@ private enum class LyricsPanelState {
 /**
  * Interactive in-capsule karaoke lyrics panel showing previously sung lines,
  * the highlighted current line, and upcoming lines so the user can sing along.
- * Tapping any synced line seeks directly to that timestamp when the active player supports seeking.
+ *
+ * Collects [SyncedLyricsManager] flows internally when parameters are null so
+ * lyric line ticks do NOT trigger recomposition of the parent capsule root.
  */
 @Composable
 fun InteractiveLyricsPanel(
-  lines: List<LyricLine>,
-  currentLineIndex: Int,
   accentColor: Color,
   canSeek: Boolean,
-  isAutoHidden: Boolean = false,
-  isSynced: Boolean = true,
-  isLoading: Boolean = false,
-  onRetry: () -> Unit = {},
+  lines: List<LyricLine>? = null,
+  currentLineIndex: Int? = null,
+  isAutoHidden: Boolean? = null,
+  isSynced: Boolean? = null,
+  isLoading: Boolean? = null,
+  extraAutoHidden: Boolean = false,
+  onRetry: () -> Unit = { SyncedLyricsManager.retryFetch() },
   onSeekToMs: (Long) -> Unit,
   onClose: () -> Unit,
   onHaptic: () -> Unit = {},
   modifier: Modifier = Modifier
 ) {
+  val liveLines by SyncedLyricsManager.lyricsLines.collectAsState()
+  val liveIndex by SyncedLyricsManager.currentLineIndex.collectAsState()
+  val liveAutoHidden by SyncedLyricsManager.isAutoHidden.collectAsState()
+  val liveSynced by SyncedLyricsManager.isSynced.collectAsState()
+  val liveLoading by SyncedLyricsManager.isLoading.collectAsState()
+
+  val effectiveLines = lines ?: liveLines
+  val effectiveIndex = currentLineIndex ?: liveIndex
+  val effectiveAutoHidden = (isAutoHidden ?: liveAutoHidden) || extraAutoHidden
+  val effectiveSynced = isSynced ?: liveSynced
+  val effectiveLoading = isLoading ?: liveLoading
+
   val listState = rememberLazyListState()
   val coroutineScope = rememberCoroutineScope()
   val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
   val isUserDragging by listState.interactionSource.collectIsDraggedAsState()
   var userScrollCooldown by remember { mutableStateOf(false) }
 
-  val isActiveLineOutOfView by remember(currentLineIndex, isSynced, lines.size) {
+  val isActiveLineOutOfView by remember(effectiveIndex, effectiveSynced, effectiveLines.size) {
     derivedStateOf {
-      if (!isSynced || currentLineIndex < 0 || lines.isEmpty()) return@derivedStateOf false
+      if (!effectiveSynced || effectiveIndex < 0 || effectiveLines.isEmpty()) return@derivedStateOf false
       val visible = listState.layoutInfo.visibleItemsInfo
       if (visible.isEmpty()) return@derivedStateOf false
-      visible.none { it.index == currentLineIndex }
+      visible.none { it.index == effectiveIndex }
     }
   }
 
@@ -127,20 +145,20 @@ fun InteractiveLyricsPanel(
     }
   }
 
-  LaunchedEffect(currentLineIndex, lines.size, isSynced, userScrollCooldown) {
-    if (!isSynced || lines.isEmpty() || userScrollCooldown || currentLineIndex < 0) return@LaunchedEffect
+  LaunchedEffect(effectiveIndex, effectiveLines.size, effectiveSynced, userScrollCooldown) {
+    if (!effectiveSynced || effectiveLines.isEmpty() || userScrollCooldown || effectiveIndex < 0) return@LaunchedEffect
     val viewportH = listState.layoutInfo.viewportSize.height
     val centerOffset = if (viewportH > 0) -(viewportH * 0.28f).toInt() else 0
     listState.animateScrollToItem(
-      index = currentLineIndex.coerceIn(0, lines.lastIndex),
+      index = effectiveIndex.coerceIn(0, effectiveLines.lastIndex),
       scrollOffset = centerOffset
     )
   }
 
   val panelState = when {
-    isAutoHidden -> LyricsPanelState.AUTO_HIDDEN
-    isLoading && lines.isEmpty() -> LyricsPanelState.LOADING
-    lines.isEmpty() -> LyricsPanelState.EMPTY
+    effectiveAutoHidden -> LyricsPanelState.AUTO_HIDDEN
+    effectiveLoading && effectiveLines.isEmpty() -> LyricsPanelState.LOADING
+    effectiveLines.isEmpty() -> LyricsPanelState.EMPTY
     else -> LyricsPanelState.CONTENT
   }
 
@@ -171,7 +189,7 @@ fun InteractiveLyricsPanel(
           modifier = Modifier.size(15.dp)
         )
         Text(
-          text = if (panelState == LyricsPanelState.CONTENT && !isSynced) {
+          text = if (panelState == LyricsPanelState.CONTENT && !effectiveSynced) {
             "كلمات الأغنية (غير متزامنة)"
           } else {
             "كلمات الأغنية المتزامنة"
@@ -182,7 +200,7 @@ fun InteractiveLyricsPanel(
           maxLines = 1,
           overflow = TextOverflow.Ellipsis
         )
-        if (canSeek && isSynced && lines.isNotEmpty() && !isAutoHidden) {
+        if (canSeek && effectiveSynced && effectiveLines.isNotEmpty() && !effectiveAutoHidden) {
           Text(
             text = "• اضغط للانتقال",
             color = TextSecondary.copy(alpha = 0.78f),
@@ -340,51 +358,56 @@ fun InteractiveLyricsPanel(
                 }
             ) {
               itemsIndexed(
-                items = lines,
+                items = effectiveLines,
                 key = { index, line -> "${index}_${line.timeMs}" }
               ) { index, line ->
-                val isCurrent = isSynced && index == currentLineIndex
-                val isPast = isSynced && currentLineIndex >= 0 && index < currentLineIndex
+                val isCurrent = effectiveSynced && index == effectiveIndex
+                val isPast = effectiveSynced && effectiveIndex >= 0 && index < effectiveIndex
                 val rowScale by animateFloatAsState(
                   targetValue = when {
-                    !isSynced -> 1f
-                    isCurrent -> 1.035f
-                    isPast -> 0.96f
+                    !effectiveSynced -> 1f
+                    isCurrent -> 1.055f
+                    isPast -> 0.955f
                     else -> 0.985f
                   },
                   animationSpec = spring(
-                    dampingRatio = 0.78f,
+                    dampingRatio = 0.72f,
                     stiffness = Spring.StiffnessMediumLow
                   ),
                   label = "lyric_row_scale"
                 )
                 val rowAlpha by animateFloatAsState(
                   targetValue = when {
-                    !isSynced -> 0.90f
+                    !effectiveSynced -> 0.90f
                     isCurrent -> 1f
-                    isPast -> 0.36f
+                    isPast -> 0.35f
                     else -> 0.78f
                   },
                   animationSpec = tween(durationMillis = 320, easing = SmoothLyricsEasing),
                   label = "lyric_row_alpha"
                 )
+                val barScale by animateFloatAsState(
+                  targetValue = if (isCurrent) 1f else 0f,
+                  animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMedium),
+                  label = "lyric_active_bar"
+                )
                 val textColor by animateColorAsState(
                   targetValue = if (isCurrent) activeHighlight else Color.White,
-                  animationSpec = tween(durationMillis = 320, easing = SmoothLyricsEasing),
+                  animationSpec = tween(durationMillis = 300, easing = SmoothLyricsEasing),
                   label = "lyric_row_color"
                 )
                 val rowBg by animateColorAsState(
-                  targetValue = if (isCurrent) accentColor.copy(alpha = 0.20f) else Color.Transparent,
-                  animationSpec = tween(durationMillis = 300, easing = SmoothLyricsEasing),
+                  targetValue = if (isCurrent) accentColor.copy(alpha = 0.24f) else Color.Transparent,
+                  animationSpec = tween(durationMillis = 280, easing = SmoothLyricsEasing),
                   label = "lyric_row_bg"
                 )
                 val rowBorderColor by animateColorAsState(
-                  targetValue = if (isCurrent) accentColor.copy(alpha = 0.48f) else Color.Transparent,
-                  animationSpec = tween(durationMillis = 300, easing = SmoothLyricsEasing),
+                  targetValue = if (isCurrent) accentColor.copy(alpha = 0.56f) else Color.Transparent,
+                  animationSpec = tween(durationMillis = 280, easing = SmoothLyricsEasing),
                   label = "lyric_row_border"
                 )
 
-                val rowCanSeek = isSynced && canSeek && line.timeMs >= 0L
+                val rowCanSeek = effectiveSynced && canSeek && line.timeMs >= 0L
                 Row(
                   modifier = Modifier
                     .testTag("lyric_line_item_$index")
@@ -397,10 +420,22 @@ fun InteractiveLyricsPanel(
                       userScrollCooldown = false
                       onSeekToMs(line.timeMs)
                     }
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                    .padding(horizontal = 9.dp, vertical = 5.dp),
                   verticalAlignment = Alignment.CenterVertically,
                   horizontalArrangement = Arrangement.SpaceBetween
                 ) {
+                  Box(
+                    modifier = Modifier
+                      .padding(end = 6.dp)
+                      .width(3.dp)
+                      .height(16.dp)
+                      .graphicsLayer {
+                        scaleY = barScale
+                        alpha = barScale
+                      }
+                      .clip(RoundedCornerShape(2.dp))
+                      .background(activeHighlight)
+                  )
                   Text(
                     text = line.text,
                     color = textColor,
@@ -421,7 +456,7 @@ fun InteractiveLyricsPanel(
                   if (isCurrent) {
                     Text(
                       text = formatLyricTimestamp(line.timeMs),
-                      color = activeHighlight.copy(alpha = 0.88f),
+                      color = activeHighlight.copy(alpha = 0.90f),
                       fontSize = 9.5.sp,
                       fontWeight = FontWeight.Bold,
                       modifier = Modifier.padding(start = 8.dp)
@@ -431,9 +466,8 @@ fun InteractiveLyricsPanel(
               }
             }
 
-            // Floating jump-back chip when user scrolled away from active synced line
             androidx.compose.animation.AnimatedVisibility(
-              visible = isSynced && (userScrollCooldown || isActiveLineOutOfView) && currentLineIndex >= 0,
+              visible = effectiveSynced && (userScrollCooldown || isActiveLineOutOfView) && effectiveIndex >= 0,
               enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.9f),
               exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.9f),
               modifier = Modifier
@@ -453,7 +487,7 @@ fun InteractiveLyricsPanel(
                       val viewportH = listState.layoutInfo.viewportSize.height
                       val centerOffset = if (viewportH > 0) -(viewportH * 0.28f).toInt() else 0
                       listState.animateScrollToItem(
-                        index = currentLineIndex.coerceIn(0, lines.lastIndex),
+                        index = effectiveIndex.coerceIn(0, effectiveLines.lastIndex),
                         scrollOffset = centerOffset
                       )
                     }

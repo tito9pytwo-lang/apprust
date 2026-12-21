@@ -87,6 +87,12 @@ object LyricsRepository {
   private val ARTIST_DASH_TITLE_REGEX = Regex("""^(.{2,45}?)\s*[-–—]\s+(.{2,80})$""")
   private val NON_ALNUM_REGEX = Regex("""[^\p{L}\p{N}\s]""")
   private val ARABIC_DIACRITICS_REGEX = Regex("""[\u064B-\u065F\u0670\u0640]""")
+  private val ARABIC_SCRIPT_REGEX = Regex("""[\u0600-\u06FF]""")
+  private val LATIN_SCRIPT_REGEX = Regex("""[A-Za-z]""")
+  private val TRANSLATION_NOISE_REGEX = Regex(
+    """\b(?:english\s*(?:version|ver\.?|cover|lyrics|translation|sub)|translated|translation|romanized|transliteration|eng\s*ver\.?)\b""",
+    RegexOption.IGNORE_CASE
+  )
   private val GENERIC_ARTIST_TOKENS = setOf(
     "unknown", "unknown artist", "various artists", "va", "music", "audio", "song",
     "official", "channel", "غير معروف", "فنان غير معروف", "متنوع"
@@ -227,12 +233,22 @@ object LyricsRepository {
     return inter / tTokens.size.coerceAtLeast(1).toDouble()
   }
 
+  internal fun hasArabicScript(text: String): Boolean = ARABIC_SCRIPT_REGEX.containsMatchIn(text)
+
+  private fun isUnwantedTranslation(candidate: LrclibTrackResponse, rawTitle: String): Boolean {
+    val combined = "${candidate.trackName.orEmpty()} ${candidate.artistName.orEmpty()}"
+    return TRANSLATION_NOISE_REGEX.containsMatchIn(combined) &&
+      !TRANSLATION_NOISE_REGEX.containsMatchIn(rawTitle)
+  }
+
   internal fun scoreCandidate(
     item: LrclibTrackResponse,
     targetTitle: String,
     targetArtist: String,
     targetDurationSec: Long?,
-    requireSynced: Boolean
+    requireSynced: Boolean,
+    rawInputTitle: String = targetTitle,
+    rawInputArtist: String = targetArtist
   ): Double {
     val lyricsField = if (requireSynced) item.syncedLyrics else item.plainLyrics
     if (lyricsField.isNullOrBlank()) return -1.0
@@ -244,62 +260,109 @@ object LyricsRepository {
     val artistScore = if (targetArtist.isNotBlank()) {
       tokenOverlapScore(targetArtist, item.artistName.orEmpty())
     } else {
-      0.5
+      0.45
     }
 
-    val durationScore = if (targetDurationSec != null && targetDurationSec > 0L && item.duration != null) {
-      val diff = abs(item.duration - targetDurationSec.toDouble())
+    val durationDiff = if (targetDurationSec != null && targetDurationSec > 0L && item.duration != null) {
+      abs(item.duration - targetDurationSec.toDouble())
+    } else {
+      null
+    }
+
+    // Never accept an unrelated singer's song just because an English title matches
+    if (targetArtist.isNotBlank() && artistScore < 0.35 && !(titleScore >= 0.90 && durationDiff != null && durationDiff <= 3.0)) {
+      return -1.0
+    }
+    if (durationDiff != null && durationDiff > 20.0 && artistScore < 0.75) {
+      return -1.0
+    }
+
+    val durationScore = if (durationDiff != null) {
       when {
-        diff <= 2.5 -> 1.0
-        diff <= 6.0 -> 0.85
-        diff <= 15.0 -> 0.55
-        diff <= 30.0 -> 0.25
+        durationDiff <= 2.5 -> 1.0
+        durationDiff <= 6.0 -> 0.85
+        durationDiff <= 12.0 -> 0.55
+        durationDiff <= 20.0 -> 0.25
         else -> 0.0
       }
     } else {
-      0.4
+      0.35
     }
 
-    val total = titleScore * 0.55 + artistScore * 0.30 + durationScore * 0.15
-    // Require stronger confidence when artist doesn't match at all
-    if (targetArtist.isNotBlank() && artistScore < 0.2 && titleScore < 0.8) {
-      return -1.0
+    var total = titleScore * 0.35 + artistScore * 0.40 + durationScore * 0.25
+
+    // Penalize unwanted English versions/translations/romanized covers
+    if (isUnwantedTranslation(item, rawInputTitle)) {
+      total -= 0.45
     }
+
+    // Strongly prefer Arabic lyrics when metadata contains Arabic script
+    val metadataHasArabic = hasArabicScript(rawInputArtist) || hasArabicScript(rawInputTitle)
+    val lyricsHasArabic = hasArabicScript(lyricsField)
+    if (metadataHasArabic) {
+      total += if (lyricsHasArabic) 0.30 else -0.35
+    } else if (lyricsHasArabic && !LATIN_SCRIPT_REGEX.containsMatchIn(lyricsField.take(120))) {
+      // If artist & duration closely match an Arabic-script song whose title is romanized/English, keep it strong
+      if (artistScore >= 0.65 && (durationDiff == null || durationDiff <= 8.0)) {
+        total += 0.12
+      }
+    }
+
     return total
   }
 
-  private fun pickBestResult(
+  private fun pickBestScoredResult(
     candidates: List<LrclibTrackResponse>?,
     targetTitle: String,
     targetArtist: String,
-    targetDurationSec: Long?
-  ): LyricsResult? {
+    targetDurationSec: Long?,
+    rawInputTitle: String,
+    rawInputArtist: String
+  ): Pair<LyricsResult, Double>? {
     val list = candidates.orEmpty()
     if (list.isEmpty()) return null
 
     // Always prefer real synced lyrics first
-    val bestSynced = list
-      .map { it to scoreCandidate(it, targetTitle, targetArtist, targetDurationSec, requireSynced = true) }
-      .filter { it.second >= 0.42 }
+    val bestSyncedPair = list
+      .map {
+        it to scoreCandidate(
+          item = it,
+          targetTitle = targetTitle,
+          targetArtist = targetArtist,
+          targetDurationSec = targetDurationSec,
+          requireSynced = true,
+          rawInputTitle = rawInputTitle,
+          rawInputArtist = rawInputArtist
+        )
+      }
+      .filter { it.second >= 0.52 }
       .maxByOrNull { it.second }
-      ?.first
-    if (bestSynced?.syncedLyrics != null) {
-      val parsed = parseLrc(bestSynced.syncedLyrics)
+    if (bestSyncedPair?.first?.syncedLyrics != null) {
+      val parsed = parseLrc(bestSyncedPair.first.syncedLyrics!!)
       if (parsed.isNotEmpty()) {
-        return LyricsResult(lines = parsed, isSynced = true)
+        return LyricsResult(lines = parsed, isSynced = true) to bestSyncedPair.second
       }
     }
 
     // Store best plain lyrics candidate as fallback
-    val bestPlain = list
-      .map { it to scoreCandidate(it, targetTitle, targetArtist, targetDurationSec, requireSynced = false) }
-      .filter { it.second >= 0.50 }
+    val bestPlainPair = list
+      .map {
+        it to scoreCandidate(
+          item = it,
+          targetTitle = targetTitle,
+          targetArtist = targetArtist,
+          targetDurationSec = targetDurationSec,
+          requireSynced = false,
+          rawInputTitle = rawInputTitle,
+          rawInputArtist = rawInputArtist
+        )
+      }
+      .filter { it.second >= 0.58 }
       .maxByOrNull { it.second }
-      ?.first
-    if (bestPlain?.plainLyrics != null) {
-      val parsedPlain = parsePlainLyrics(bestPlain.plainLyrics)
+    if (bestPlainPair?.first?.plainLyrics != null) {
+      val parsedPlain = parsePlainLyrics(bestPlainPair.first.plainLyrics!!)
       if (parsedPlain.isNotEmpty()) {
-        return LyricsResult(lines = parsedPlain, isSynced = false)
+        return LyricsResult(lines = parsedPlain, isSynced = false) to bestPlainPair.second
       }
     }
     return null
@@ -428,15 +491,28 @@ object LyricsRepository {
     val splitPair = splitArtistAndTitleIfCombined(rawTitle, rawArtist)
     val attemptedQueries = mutableSetOf<String>()
     var sawTransientError = false
+    var bestSyncedResult: LyricsResult? = null
+    var bestSyncedScore = -1.0
     var fallbackPlain: LyricsResult? = null
+    var fallbackPlainScore = -1.0
 
-    fun considerPlain(candidate: LyricsResult?) {
-      if (candidate != null && !candidate.isSynced && candidate.isNotEmpty && fallbackPlain == null) {
-        fallbackPlain = candidate
+    fun consider(candidate: Pair<LyricsResult, Double>?) {
+      if (candidate == null) return
+      val (res, score) = candidate
+      if (res.isSynced && res.isNotEmpty) {
+        if (score > bestSyncedScore) {
+          bestSyncedScore = score
+          bestSyncedResult = res
+        }
+      } else if (res.isNotEmpty) {
+        if (score > fallbackPlainScore) {
+          fallbackPlainScore = score
+          fallbackPlain = res
+        }
       }
     }
 
-    suspend fun tryDirectGet(a: String, t: String): LyricsResult? {
+    suspend fun tryDirectGet(a: String, t: String): Pair<LyricsResult, Double>? {
       if (a.isBlank() || t.isBlank()) return null
       val key = "GET|$a|$t"
       if (!attemptedQueries.add(key)) return null
@@ -444,13 +520,19 @@ object LyricsRepository {
         val resp = apiService.getLyrics(artistName = a, trackName = t, durationSec = durationSec)
         when {
           resp.isSuccessful -> {
-            val body = resp.body()
-            val synced = body?.syncedLyrics?.takeIf { it.isNotBlank() }?.let { parseLrc(it) }
+            val body = resp.body() ?: return null
+            val syncedScore = scoreCandidate(body, t, a, durationSec, requireSynced = true, rawTitle, rawArtist)
+            val synced = if (syncedScore >= 0.50) {
+              body.syncedLyrics?.takeIf { it.isNotBlank() }?.let { parseLrc(it) }
+            } else null
             if (!synced.isNullOrEmpty()) {
-              LyricsResult(synced, isSynced = true)
+              LyricsResult(synced, isSynced = true) to syncedScore
             } else {
-              val plain = body?.plainLyrics?.takeIf { it.isNotBlank() }?.let { parsePlainLyrics(it) }
-              if (!plain.isNullOrEmpty()) considerPlain(LyricsResult(plain, isSynced = false))
+              val plainScore = scoreCandidate(body, t, a, durationSec, requireSynced = false, rawTitle, rawArtist)
+              val plain = if (plainScore >= 0.55) {
+                body.plainLyrics?.takeIf { it.isNotBlank() }?.let { parsePlainLyrics(it) }
+              } else null
+              if (!plain.isNullOrEmpty()) consider(LyricsResult(plain, isSynced = false) to plainScore)
               null
             }
           }
@@ -468,7 +550,7 @@ object LyricsRepository {
       }
     }
 
-    suspend fun tryPairSearch(a: String, t: String): LyricsResult? {
+    suspend fun tryPairSearch(a: String, t: String): Pair<LyricsResult, Double>? {
       if (a.isBlank() || t.isBlank()) return null
       val key = "PAIR|$a|$t"
       if (!attemptedQueries.add(key)) return null
@@ -476,11 +558,9 @@ object LyricsRepository {
         val resp = apiService.searchLyrics(trackName = t, artistName = a)
         when {
           resp.isSuccessful -> {
-            val picked = pickBestResult(resp.body(), t, a, durationSec)
-            if (picked?.isSynced == true) picked else {
-              considerPlain(picked)
-              null
-            }
+            val picked = pickBestScoredResult(resp.body(), t, a, durationSec, rawTitle, rawArtist)
+            consider(picked)
+            if (picked?.first?.isSynced == true) picked else null
           }
           resp.code() == 404 -> null
           else -> {
@@ -496,7 +576,7 @@ object LyricsRepository {
       }
     }
 
-    suspend fun tryQuerySearch(q: String, targetTitle: String, targetArtist: String): LyricsResult? {
+    suspend fun tryQuerySearch(q: String, targetTitle: String, targetArtist: String): Pair<LyricsResult, Double>? {
       val trimmed = q.replace(WHITESPACE_REGEX, " ").trim()
       if (trimmed.length < 2) return null
       val key = "Q|$trimmed"
@@ -505,11 +585,9 @@ object LyricsRepository {
         val resp = apiService.searchLyricsQuery(query = trimmed)
         when {
           resp.isSuccessful -> {
-            val picked = pickBestResult(resp.body(), targetTitle, targetArtist, durationSec)
-            if (picked?.isSynced == true) picked else {
-              considerPlain(picked)
-              null
-            }
+            val picked = pickBestScoredResult(resp.body(), targetTitle, targetArtist, durationSec, rawTitle, rawArtist)
+            consider(picked)
+            if (picked?.first?.isSynced == true) picked else null
           }
           resp.code() == 404 -> null
           else -> {
@@ -525,48 +603,63 @@ object LyricsRepository {
       }
     }
 
+    // Only short-circuit early on a strong confident synced match (>= 0.80)
+    fun isStrongHit(pair: Pair<LyricsResult, Double>?): Boolean =
+      pair != null && pair.first.isSynced && pair.second >= 0.80
+
     // Strategy 1: exact GET with raw metadata, then cleaned metadata
     if (isQueryableValue(rawArtist)) {
-      tryDirectGet(rawArtist, rawTitle)?.let { return@withContext it }
+      val hit1 = tryDirectGet(rawArtist, rawTitle)
+      consider(hit1)
+      if (isStrongHit(hit1)) return@withContext hit1!!.first
       if (cleanArtist != rawArtist || cleanTitle != rawTitle) {
-        tryDirectGet(cleanArtist, cleanTitle)?.let { return@withContext it }
+        val hit2 = tryDirectGet(cleanArtist, cleanTitle)
+        consider(hit2)
+        if (isStrongHit(hit2)) return@withContext hit2!!.first
       }
     }
 
     // Strategy 2: structured search by track_name + artist_name
     if (cleanArtist.isNotBlank() && cleanTitle.isNotBlank()) {
-      tryPairSearch(cleanArtist, cleanTitle)?.let { return@withContext it }
+      val hit = tryPairSearch(cleanArtist, cleanTitle)
+      if (isStrongHit(hit)) return@withContext hit!!.first
     }
 
     // Strategy 3: if title actually contains "Artist - Title", try that pair too
     if (splitPair != null) {
       val (splitArtist, splitTitle) = splitPair
-      tryDirectGet(splitArtist, splitTitle)?.let { return@withContext it }
-      tryPairSearch(splitArtist, splitTitle)?.let { return@withContext it }
-      tryQuerySearch("$splitArtist $splitTitle", splitTitle, splitArtist)?.let { return@withContext it }
-      // Also try swapped in case title was "Song - Artist"
-      tryPairSearch(splitTitle, splitArtist)?.let { return@withContext it }
+      val hitGet = tryDirectGet(splitArtist, splitTitle)
+      consider(hitGet)
+      if (isStrongHit(hitGet)) return@withContext hitGet!!.first
+      val hitPair = tryPairSearch(splitArtist, splitTitle)
+      if (isStrongHit(hitPair)) return@withContext hitPair!!.first
+      val hitQ = tryQuerySearch("$splitArtist $splitTitle", splitTitle, splitArtist)
+      if (isStrongHit(hitQ)) return@withContext hitQ!!.first
+      val hitSwap = tryPairSearch(splitTitle, splitArtist)
+      if (isStrongHit(hitSwap)) return@withContext hitSwap!!.first
     }
 
     // Strategy 4: broad combined query q="artist title"
     if (cleanArtist.isNotBlank() && cleanTitle.isNotBlank()) {
-      tryQuerySearch("$cleanArtist $cleanTitle", cleanTitle, cleanArtist)?.let { return@withContext it }
+      val hit = tryQuerySearch("$cleanArtist $cleanTitle", cleanTitle, cleanArtist)
+      if (isStrongHit(hit)) return@withContext hit!!.first
     }
 
-    // Strategy 5: title-only broad query (handles YouTube channel names, wrong artist tag, Arabic/English mismatch)
+    // Strategy 5: title-only broad query (strictly filtered by artist/duration to prevent wrong English songs)
     if (cleanTitle.isNotBlank()) {
-      tryQuerySearch(cleanTitle, cleanTitle, cleanArtist)?.let { return@withContext it }
+      val hit = tryQuerySearch(cleanTitle, cleanTitle, cleanArtist)
+      if (isStrongHit(hit)) return@withContext hit!!.first
     }
 
     // Strategy 6: swapped artist/title (common in Square / local MP3 files)
     if (cleanArtist.isNotBlank() && cleanTitle.isNotBlank()) {
-      tryPairSearch(cleanTitle, cleanArtist)?.let { return@withContext it }
+      val hit = tryPairSearch(cleanTitle, cleanArtist)
+      if (isStrongHit(hit)) return@withContext hit!!.first
     }
 
-    // Return plain lyrics fallback if we found real words even without timestamps
-    if (fallbackPlain != null) {
-      return@withContext fallbackPlain
-    }
+    // Return best synced match across all strategies before falling back to plain lyrics
+    bestSyncedResult?.let { return@withContext it }
+    fallbackPlain?.let { return@withContext it }
 
     // Do not permanently negative-cache transient HTTP 5xx / 429 / network errors
     if (sawTransientError) null else LyricsResult.EMPTY

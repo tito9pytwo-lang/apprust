@@ -6,10 +6,10 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
-import androidx.compose.ui.test.swipeUp
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.CapsuleBackupManager
 import com.example.data.CapsuleSettings
@@ -119,6 +119,34 @@ class SyncedLyricsTest {
     assertTrue(
       LyricsRepository.scoreCandidate(unrelated, "انت عمري", "أم كلثوم", 208L, requireSynced = true) < 0.0
     )
+
+    // Unrelated English song with identical English title must be rejected
+    val wrongEnglishSong = LrclibTrackResponse(
+      trackName = "Habibi",
+      artistName = "Random English Pop Star",
+      duration = 200.0,
+      syncedLyrics = "[00:01.00]baby come with me tonight"
+    )
+    assertTrue(
+      LyricsRepository.scoreCandidate(wrongEnglishSong, "Habibi", "Mohamed Ramadan", 200L, requireSynced = true) < 0.0
+    )
+
+    // Original Arabic lyrics beat an English translation/version for the same artist & title
+    val arabicOriginal = LrclibTrackResponse(
+      trackName = "Habibi",
+      artistName = "Mohamed Ramadan",
+      duration = 200.0,
+      syncedLyrics = "[00:01.00]يا حبيبي انت قلبي"
+    )
+    val englishTranslation = LrclibTrackResponse(
+      trackName = "Habibi (English Version)",
+      artistName = "Mohamed Ramadan",
+      duration = 200.0,
+      syncedLyrics = "[00:01.00]my love you are my heart"
+    )
+    val origScore = LyricsRepository.scoreCandidate(arabicOriginal, "Habibi", "Mohamed Ramadan", 200L, requireSynced = true)
+    val transScore = LyricsRepository.scoreCandidate(englishTranslation, "Habibi", "Mohamed Ramadan", 200L, requireSynced = true)
+    assertTrue("Original Arabic ($origScore) must beat English translation ($transScore)", origScore > transScore)
   }
 
   @Test
@@ -472,11 +500,13 @@ class SyncedLyricsTest {
     composeTestRule.onNodeWithTag("lyric_line_item_1").assertIsDisplayed().assertTextContains("Current lyric line")
     composeTestRule.onNodeWithTag("lyric_line_item_2").assertIsDisplayed().assertTextContains("Upcoming lyric line")
 
-    // Swiping UP inside the lyrics sheet must scroll lyrics, NEVER dismiss the capsule
+    // Dragging UP inside the lyrics sheet must scroll lyrics, NEVER dismiss the capsule
     composeTestRule.onNodeWithTag("lyrics_sheet_panel", useUnmergedTree = true).performTouchInput {
-      swipeUp()
+      down(center)
+      moveBy(Offset(0f, -90f), delayMillis = 16L)
+      up()
     }
-    composeTestRule.mainClock.advanceTimeBy(450L)
+    composeTestRule.mainClock.advanceTimeBy(300L)
     composeTestRule.waitForIdle()
     assertEquals(0, dismissCount)
     composeTestRule.onNodeWithTag("lyrics_sheet_panel", useUnmergedTree = true).assertIsDisplayed()
