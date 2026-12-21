@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Dynamic Capsule</string>
+    <string name="accessibility_service_label">Dynamic Capsule</string>
+    <string name="accessibility_service_description">يُستخدم لعرض الكبسولة التفاعلية أعلى الشاشة فوق التطبيقات الأخرى عبر نافذة إمكانية الوصول بدون قراءة محتوى الشاشة.</string>
+</resources>
