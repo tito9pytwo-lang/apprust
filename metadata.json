@@ -1,0 +1,8 @@
+{
+  "name": "حل مشكله جلب نصوص",
+  "description": "Floating music capsule inspired by Realme Mini Capsule and Dynamic Island with real system media controls and animated visualizer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
