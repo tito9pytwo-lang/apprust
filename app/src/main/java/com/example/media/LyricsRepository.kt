@@ -80,6 +80,7 @@ data class LrclibTrackResponse(
   @param:Json(name = "id") val id: Long? = null,
   @param:Json(name = "trackName") val trackName: String? = null,
   @param:Json(name = "artistName") val artistName: String? = null,
+  @param:Json(name = "albumName") val albumName: String? = null,
   @param:Json(name = "duration") val duration: Double? = null,
   @param:Json(name = "syncedLyrics") val syncedLyrics: String? = null,
   @param:Json(name = "plainLyrics") val plainLyrics: String? = null,
@@ -95,6 +96,7 @@ interface LrclibApiService {
   suspend fun getLyrics(
     @Query("artist_name") artistName: String,
     @Query("track_name") trackName: String,
+    @Query("album_name") albumName: String? = null,
     @Query("duration") durationSec: Long? = null
   ): Response<LrclibTrackResponse>
 
@@ -123,15 +125,23 @@ object LyricsRepository {
   private const val LRCLIB_BASE_URL = "https://lrclib.net/"
   private const val LYRICS_OVH_BASE_URL = "https://api.lyrics.ovh/"
   private const val MAX_CACHE_ENTRIES = 120
+  private const val CACHE_SCHEMA_VERSION = "v2:"
   private const val NEGATIVE_CACHE_TTL_MS = 5 * 60_000L
   private const val POSITIVE_DISK_TTL_MS = 30L * 24 * 60 * 60_000L
   private const val DURATION_TOLERANCE_SEC = 2.0
-  private const val USER_AGENT = "DynamicCapsule/2.1 (Android)"
-  private const val LANGUAGE_SAMPLE_LINES = 5
+  private const val MAX_DURATION_DIFF_SEC = 15.0
+  private const val USER_AGENT = "DynamicCapsule/2.2 (Android)"
+  private const val LANGUAGE_SAMPLE_LINES = 20
 
-  private val TIMESTAMP_REGEX = Regex("""\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?]""")
-  private val OFFSET_REGEX = Regex("""\[offset:\s*([+-]?\d+)\s*]""", RegexOption.IGNORE_CASE)
+  private val TIMESTAMP_REGEX = Regex("""\[\s*(\d{1,3}):(\d{2})(?:[.,:](\d{1,3}))?\s*]""")
+  private val HOUR_TIMESTAMP_REGEX = Regex("""\[\s*(\d{1,2}):(\d{2}):(\d{2})(?:[.,:](\d{1,3}))?\s*]""")
+  private val INLINE_WORD_TIMESTAMP_REGEX = Regex("""<\s*\d{1,3}:\d{2}(?:[.,:]\d{1,3})?\s*>""")
+  private val LRC_TAG_LINE_REGEX = Regex("""^\s*\[[a-zA-Z]{2,10}:.*]\s*$""")
+  private val INVISIBLE_EDGE_CHARS_REGEX = Regex("""^[\uFEFF\u200E\u200F\u202A-\u202E\u2066-\u2069\s]+|[\uFEFF\u200E\u200F\u202A-\u202E\u2066-\u2069\s]+$""")
+  private val OFFSET_REGEX = Regex("""\[\s*offset:\s*([+-]?\d+)\s*]""", RegexOption.IGNORE_CASE)
   private val WHITESPACE_REGEX = Regex("""\s+""")
+  private val APOSTROPHE_REGEX = Regex("""['’`ʼ]""")
+  private val LEADING_ARTICLE_REGEX = Regex("""^(?:the|dj)\s+""", RegexOption.IGNORE_CASE)
   private val BRACKET_NOISE_REGEX = Regex(
     """\s*[\(\[](?:[^)\]]*(?:official|music\s*video|lyric|audio|visualizer|mv|m/v|hd|4k|8k|hq|uhd|remaster|live|acoustic|karaoke|instrumental|version|edit|mix|remix|slowed|reverb|sped\s*up|nightcore|feat\.?|ft\.?|prod\.?|with|explicit|clean|bonus|deluxe|extended|clip|video|كلمات|فيديو|كليب|حصري|مترجم|أغنية|اغنية|الاصلية|الأصلية|نسخة|النسخة|لايف|مباشر|\b(?:19|20)\d{2}\b)[^)\]]*)[\)\]]""",
     RegexOption.IGNORE_CASE
@@ -142,7 +152,8 @@ object LyricsRepository {
   )
   private val TITLE_PIPE_SPLIT_REGEX = Regex("""\s*[\|•·/\\]{1,2}\s*""")
   private val ARTIST_TOPIC_REGEX = Regex("""\s*[-–—]?\s*(?:topic|vevo|official(?:\s*channel)?|music(?:\s*channel)?)$""", RegexOption.IGNORE_CASE)
-  private val ARTIST_MULTI_REGEX = Regex("""\s*(?:,|&|;|\bfeat\.?\b|\bft\.?\b|\bx\b|\band\b|\bwith\b|و)\s*""", RegexOption.IGNORE_CASE)
+  // Require whitespace around Arabic conjunction 'و' and Latin word separators so names like 'عمرو دياب', 'فيروز', 'أم كلثوم', 'وائل' are never split.
+  private val ARTIST_MULTI_REGEX = Regex("""(?:\s*(?:,|&|;)\s*|\s+(?:feat\.?|ft\.?|x|and|with|و)\s+)""", RegexOption.IGNORE_CASE)
   private val ARTIST_DASH_TITLE_REGEX = Regex("""^(.{2,45}?)\s*[-–—]\s+(.{2,80})$""")
   private val NON_ALNUM_REGEX = Regex("""[^\p{L}\p{N}\s]""")
   private val WORD_TOKEN_REGEX = Regex("""[\p{L}']+""")
@@ -153,14 +164,67 @@ object LyricsRepository {
   private val HANGUL_REGEX = Regex("""[\uAC00-\uD7AF]""")
   private val CJK_REGEX = Regex("""[\u4E00-\u9FFF]""")
   private val LATIN_SCRIPT_REGEX = Regex("""[A-Za-zÀ-ÿ]""")
+  private val ARABIZI_TOKEN_REGEX = Regex("""\b(?=[a-z0-9]*[a-z])[a-z]*[235789][a-z235789]*\b""", RegexOption.IGNORE_CASE)
 
   private val TRANSLATION_NOISE_REGEX = Regex(
-    """(?:\b(?:english\s*(?:version|ver\.?|cover|lyrics|translation|sub(?:titles?)?|dub)|eng\.?\s*(?:ver\.?|version|sub|lyrics)|translated(?:\s+lyrics)?|translation|traduction|traduccion|traducción|romanized|romaji|transliteration|sub\.?\s*en)\b|ترجم[ةه]|مترجم[ةه]?)""",
+    """(?:\b(?:english\s*(?:version|ver\.?|cover|lyrics|translation|sub(?:titles?)?|dub)|eng\.?\s*(?:ver\.?|version|sub|lyrics)|en\.?\s*(?:ver\.?|version|sub|translation)|translated(?:\s+lyrics)?|translation|traduction|traduccion|traducción|romanized|romaji|transliteration|arabizi|franco(?:\s*arab)?|sub\.?\s*en)\b|[\(\[]\s*(?:en|eng|english)\s*[\)\]]|ترجم[ةه]|مترجم[ةه]?|بالانجليزي[ةه]?|بالإنجليزي[ةه]?|انجليزي[ةه]?|إنجليزي[ةه]?|مع\s*الترجم[ةه]|رومنة|رومانجي|كاريوكي)""",
     RegexOption.IGNORE_CASE
   )
   private val GENERIC_ARTIST_TOKENS = setOf(
     "unknown", "unknown artist", "various artists", "va", "music", "audio", "song",
     "official", "channel", "غير معروف", "فنان غير معروف", "متنوع"
+  )
+  private val GENERIC_ALBUM_TOKENS = setOf(
+    "unknown", "unknown album", "single", "ep", "album", "ost", "soundtrack",
+    "غير معروف", "البوم غير معروف", "منفرد", "اغنيه منفرده"
+  )
+  private val LIKELY_ARABIC_ARTISTS = setOf(
+    "amr diab", "mohamed ramadan", "mohammed ramadan", "tamer hosny", "tamer ashour", "tamer ashoor",
+    "elissa", "nancy ajram", "sherine", "shereen", "sherine abdel wahab", "wegz", "marwan pablo",
+    "marwan moussa", "afroto", "lege cy", "cairokee", "fairuz", "fairouz", "fayrouz",
+    "umm kulthum", "om kalthoum", "oum kalthoum", "abdel halim", "abdel halim hafez", "warda",
+    "george wassouf", "wael kfoury", "ragheb alama", "kadim al sahir", "kazem el saher",
+    "saad lamjarred", "hussein al jassmi", "hussain al jassmi", "myriam fares", "carole samaha",
+    "nawal al zoghbi", "yara", "majida el roumi", "saber rebai", "hamaki", "mohamed hamaki",
+    "ramy sabry", "ramy gamal", "bahaa sultan", "ahmed saad", "assala", "asala", "angham",
+    "hassan shakosh", "hamo beka", "omar kamal", "mohamed mounir", "hani shaker", "hisham abbas",
+    "mostafa amar", "ehab tawfik", "cheb khaled", "cheb mami", "balti", "soolking", "dystinct",
+    "saint levant", "elyanna", "nassif zeytoun", "ziad bourji", "melhem zein", "assi el hallani",
+    "fadel shaker", "fadl shaker", "majid al mohandis", "rashed al majed", "abdul majeed abdullah",
+    "mohammed abdu", "ahlam", "balqees", "maher zain", "sami yusuf", "humood alkhudher",
+    "elgrandetoto", "didine canon", "zouhair bahaoui", "dounia batma", "latifa", "tul8te",
+    "shabjdeed", "massar egbari", "sharmoofers", "mohammed assaf", "joseph attieh", "samira said",
+    "najwa karam", "haifa wehbe", "maya diab", "rouby", "hakim", "ahmed sheba", "reda el bahrawy",
+    "mahmoud el esseily", "aziz maraka", "adonis", "jadal", "autostrad", "hamza namira",
+    "muslim", "essam sasa", "disco misr", "siilawy", "big sam", "al shami", "shami",
+    "bissan ismail", "walid toufic", "najat", "fayza ahmed", "farid al atrash", "asmahan",
+    "dalida", "souad massi", "amr mostafa", "mohamed fouad", "medhat saleh", "ali el haggar",
+    "ahmed kamel", "zap tharwat", "amir eid", "ramy ayach", "joseph attiyeh",
+    "nawal", "moustafa hagag", "mustafa hajaj", "mahmoud ellithy", "saad el soghayar",
+    "ahmed ezzat", "karim mahmoud", "hatem ammor", "douzi", "aminux", "manal", "tagne", "lartiste"
+  )
+  private val TRANSLITERATED_ARABIC_TITLE_TOKENS = setOf(
+    "habibi", "habiby", "habibti", "tamally", "maak", "omri", "omry", "enta", "enti",
+    "albi", "alby", "qalbi", "galbi", "galby", "rouhi", "rohi", "hayati", "hayaty",
+    "gharam", "leila", "laila", "layla", "layali", "boshret", "kheir", "sawah", "tabtab",
+    "bahebak", "bahibak", "bhebak", "behebak", "ahebak", "baddi", "doub", "kalam", "eneih",
+    "bakht", "mafeesh", "mish", "mesh", "aarefa", "qamar", "amar", "dounia", "donia", "dunya",
+    "salama", "wallah", "yalla", "daqaat", "daqat", "shokran", "sabah", "helwa", "eyoun",
+    "oyoun", "ayoun", "nour", "noor", "zay", "assal", "maktoub", "fakerni", "nasini",
+    "baeed", "anny", "waheshni", "ghali", "ghaly", "keda", "ezzay", "ezay", "emta", "leih",
+    "fein", "wenta", "wenti", "bta3", "ashan", "haga", "saheb", "khalas", "khlas", "bint",
+    "welad", "wlad", "elhob", "el7ob", "hobb", "hawak", "waqt", "ya", "masr", "beirut",
+    "baghdad", "mahragan", "tarab", "salam", "amira", "ammar", "ghazal", "ahla", "shoq", "shouq"
+  )
+  private val ROMANIZED_ARABIC_LYRIC_TOKENS = setOf(
+    "habibi", "habiby", "habibti", "ana", "enta", "enti", "entom", "ehna", "albi", "alby",
+    "qalbi", "galbi", "galby", "rouhi", "rohi", "hayati", "hayaty", "omri", "omry", "ya",
+    "maak", "maaya", "wayak", "bahebak", "bahibak", "bhebak", "baddi", "badi", "mesh",
+    "mish", "keda", "kda", "wallah", "walah", "yalla", "law", "hatta", "baeed", "anny",
+    "dounia", "donia", "dunya", "leila", "layla", "layali", "gharam", "kalam", "haga",
+    "ashan", "ezzay", "ezay", "emta", "leih", "fein", "wenta", "wenti", "kol", "koll",
+    "khalas", "saheb", "hobb", "el", "ely", "elli", "bta3", "hawak", "eyoun", "oyoun",
+    "nour", "noor", "sawt", "ghali", "waheshni", "tamally", "helwa", "shoft", "shuft"
   )
 
   private val FRENCH_MARKERS = setOf(
@@ -332,10 +396,26 @@ object LyricsRepository {
     }
   }
 
-  fun buildDiskCacheKey(artist: String, title: String, durationMs: Long): String {
+  fun buildDiskCacheKey(artist: String, title: String, durationMs: Long, album: String = ""): String {
     val base = buildCacheKey(artist, title)
     val durBucket = durationBucketSec(durationMs)
-    return if (durBucket > 0L) "$base|$durBucket" else base
+    val cleanAlbum = normalizeAlbumForKey(album)
+    return buildString {
+      append(CACHE_SCHEMA_VERSION).append(base)
+      if (durBucket > 0L) {
+        append('|').append(durBucket)
+      }
+      if (cleanAlbum.isNotEmpty()) {
+        append("|a:").append(cleanAlbum)
+      }
+    }
+  }
+
+  private fun normalizeAlbumForKey(album: String): String {
+    val cleaned = cleanTitleForSearch(album)
+    if (cleaned.isBlank()) return ""
+    val norm = normalizeArabicAndText(cleaned)
+    return if (norm.isEmpty() || norm in GENERIC_ALBUM_TOKENS) "" else norm
   }
 
   private fun durationBucketSec(durationMs: Long): Long {
@@ -352,7 +432,7 @@ object LyricsRepository {
     }
     s = s.replace(BRACKET_NOISE_REGEX, "")
     s = s.replace(TITLE_DASH_SUFFIX_REGEX, "")
-    s = s.replace("\"", "").replace("'", "'")
+    s = s.replace("\"", "").replace("’", "'").replace("`", "'")
       .replace(WHITESPACE_REGEX, " ")
       .trim()
     return s.ifBlank { raw.trim() }
@@ -365,6 +445,13 @@ object LyricsRepository {
     val primary = withoutTopic.split(ARTIST_MULTI_REGEX).firstOrNull()?.trim().orEmpty()
     val cleaned = primary.ifBlank { withoutTopic }.replace(WHITESPACE_REGEX, " ").trim()
     return if (isGenericArtist(cleaned)) "" else cleaned
+  }
+
+  private fun stripArtistSuffixesOnly(raw: String): String {
+    val trimmed = raw.trim()
+    if (isGenericArtist(trimmed)) return ""
+    val withoutTopic = trimmed.replace(ARTIST_TOPIC_REGEX, "").trim()
+    return if (isGenericArtist(withoutTopic)) "" else withoutTopic.replace(WHITESPACE_REGEX, " ").trim()
   }
 
   internal fun splitArtistAndTitleIfCombined(rawTitle: String, rawArtist: String): Pair<String, String>? {
@@ -380,6 +467,11 @@ object LyricsRepository {
     return norm.isEmpty() || norm in GENERIC_ARTIST_TOKENS
   }
 
+  private fun isGenericAlbum(raw: String): Boolean {
+    val norm = normalizeArabicAndText(raw)
+    return norm.isEmpty() || norm in GENERIC_ALBUM_TOKENS
+  }
+
   private fun normalizeArabicAndText(raw: String): String {
     return raw.trim()
       .lowercase()
@@ -387,40 +479,271 @@ object LyricsRepository {
       .replace('أ', 'ا')
       .replace('إ', 'ا')
       .replace('آ', 'ا')
+      .replace('ٱ', 'ا')
+      .replace('ؤ', 'و')
+      .replace('ئ', 'ي')
       .replace('ة', 'ه')
       .replace('ى', 'ي')
+      .replace(APOSTROPHE_REGEX, "")
       .replace(NON_ALNUM_REGEX, " ")
       .replace(WHITESPACE_REGEX, " ")
       .trim()
   }
 
-  private fun tokenOverlapScore(target: String, candidate: String): Double {
-    val tNorm = normalizeArabicAndText(target)
-    val cNorm = normalizeArabicAndText(candidate)
-    if (tNorm.isEmpty() || cNorm.isEmpty()) return 0.0
-    if (tNorm == cNorm) return 1.0
-    if (cNorm.contains(tNorm) || tNorm.contains(cNorm)) return 0.85
-    val tTokens = tNorm.split(' ').filter { it.isNotEmpty() }.toSet()
-    val cTokens = cNorm.split(' ').filter { it.isNotEmpty() }.toSet()
+  private fun stripLeadingArticle(norm: String): String {
+    val stripped = norm.replace(LEADING_ARTICLE_REGEX, "").trim()
+    return if (stripped.isNotEmpty()) stripped else norm
+  }
+
+  private fun toPhoneticSkeletonToken(rawToken: String): String {
+    if (rawToken.isEmpty()) return ""
+    val sb = StringBuilder()
+    var i = 0
+    val s = rawToken.lowercase()
+    while (i < s.length) {
+      val ch = s[i]
+      val next = s.getOrNull(i + 1)
+      when {
+        // Multi-char Latin digraphs
+        ch == 's' && next == 'h' -> { sb.append('S'); i += 2; continue }
+        ch == 'c' && next == 'h' -> { sb.append('S'); i += 2; continue }
+        ch == 'k' && next == 'h' -> { sb.append('X'); i += 2; continue }
+        ch == 'g' && next == 'h' -> { sb.append('G'); i += 2; continue }
+        ch == 'p' && next == 'h' -> { sb.append('f'); i += 2; continue }
+        ch == 't' && next == 'h' -> { sb.append('t'); i += 2; continue }
+        ch == 'd' && next == 'h' -> { sb.append('d'); i += 2; continue }
+        // Arabic consonants
+        ch == 'ب' -> sb.append('b')
+        ch == 'ت' || ch == 'ط' || ch == 'ث' -> sb.append('t')
+        ch == 'ج' -> sb.append('j')
+        ch == 'ح' || ch == 'ه' || ch == 'ة' -> sb.append('h')
+        ch == 'خ' -> sb.append('X')
+        ch == 'د' || ch == 'ذ' || ch == 'ض' -> sb.append('d')
+        ch == 'ر' -> sb.append('r')
+        ch == 'ز' || ch == 'ظ' -> sb.append('z')
+        ch == 'س' || ch == 'ص' -> sb.append('s')
+        ch == 'ش' -> sb.append('S')
+        ch == 'غ' -> sb.append('G')
+        ch == 'ف' -> sb.append('f')
+        ch == 'ق' || ch == 'ك' -> sb.append('k')
+        ch == 'ل' -> sb.append('l')
+        ch == 'م' -> sb.append('m')
+        ch == 'ن' -> sb.append('n')
+        ch == 'و' -> {
+          // Keep initial 'و' (e.g. وائل / وسوف / ويجز), drop medial/final long vowel 'و'
+          if (sb.isEmpty()) sb.append('w')
+        }
+        ch == 'ي' || ch == 'ى' -> {
+          if (sb.isEmpty()) sb.append('y')
+        }
+        // Vowels & weak glottals dropped across Arabic/Latin
+        ch == 'ا' || ch == 'أ' || ch == 'إ' || ch == 'آ' || ch == 'ع' || ch == 'ء' || ch == 'ؤ' || ch == 'ئ' -> Unit
+        ch == 'a' || ch == 'e' || ch == 'i' || ch == 'o' || ch == 'u' -> Unit
+        ch == 'y' -> if (sb.isEmpty()) sb.append('y')
+        ch == 'w' -> if (sb.isEmpty()) sb.append('w')
+        ch == 'c' -> sb.append(if (next == 'e' || next == 'i' || next == 'y') 's' else 'k')
+        ch == 'g' -> sb.append('j')
+        ch == 'q' -> sb.append('k')
+        ch == 'p' -> sb.append('b')
+        ch == 'v' -> sb.append('f')
+        ch in 'b'..'z' -> sb.append(ch)
+        ch == '7' -> sb.append('h')
+        ch == '5' -> sb.append('X')
+      }
+      i++
+    }
+    // Collapse consecutive duplicate consonants (e.g. tamally -> tml, habibi -> hbb stays distinct from hb)
+    val collapsed = StringBuilder()
+    for (c in sb) {
+      if (collapsed.isEmpty() || collapsed.last() != c) {
+        collapsed.append(c)
+      }
+    }
+    return collapsed.toString()
+  }
+
+  private fun crossScriptSkeletonScore(target: String, candidate: String): Double {
+    if (hasArabicScript(target) == hasArabicScript(candidate)) return 0.0
+    val tTokens = normalizeArabicAndText(target).split(' ').filter { it.isNotEmpty() }
+      .map { toPhoneticSkeletonToken(it) }.filter { it.isNotEmpty() }
+    val cTokens = normalizeArabicAndText(candidate).split(' ').filter { it.isNotEmpty() }
+      .map { toPhoneticSkeletonToken(it) }.filter { it.isNotEmpty() }
+    if (tTokens.isEmpty() || cTokens.isEmpty()) return 0.0
+    if (tTokens == cTokens) {
+      val totalLen = tTokens.sumOf { it.length }
+      return if (totalLen >= 3) 0.94 else 0.0
+    }
+    val tSet = tTokens.toSet()
+    val cSet = cTokens.toSet()
+    val inter = tSet.intersect(cSet).size.toDouble()
+    val union = tSet.union(cSet).size.toDouble()
+    if (inter == 0.0 || union == 0.0) return 0.0
+    val jaccard = inter / union
+    return if (jaccard >= 0.75) jaccard * 0.92 else 0.0
+  }
+
+  private fun symmetricTokenScore(targetNorm: String, candidateNorm: String): Double {
+    if (targetNorm.isEmpty() || candidateNorm.isEmpty()) return 0.0
+    if (targetNorm == candidateNorm) return 1.0
+    val tTokens = targetNorm.split(' ').filter { it.isNotEmpty() }.toSet()
+    val cTokens = candidateNorm.split(' ').filter { it.isNotEmpty() }.toSet()
     if (tTokens.isEmpty() || cTokens.isEmpty()) return 0.0
     val inter = tTokens.intersect(cTokens).size.toDouble()
-    return inter / tTokens.size.coerceAtLeast(1).toDouble()
+    if (inter == 0.0) return 0.0
+    val union = tTokens.union(cTokens).size.toDouble()
+    // Symmetric Jaccard prevents 'Ahmed' matching 'Ahmed Saad' or 'Love' matching 'Love Story' with 1.0
+    return inter / union
+  }
+
+  private fun splitArtistEntities(rawArtist: String): List<String> {
+    return rawArtist.replace(ARTIST_TOPIC_REGEX, "")
+      .split(ARTIST_MULTI_REGEX)
+      .map { stripLeadingArticle(normalizeArabicAndText(it)) }
+      .filter { it.isNotEmpty() && it !in GENERIC_ARTIST_TOKENS }
+      .distinct()
+  }
+
+  internal fun titleSimilarityScore(target: String, candidate: String): Double {
+    val tNorm = normalizeArabicAndText(cleanTitleForSearch(target))
+    val cNorm = normalizeArabicAndText(cleanTitleForSearch(candidate))
+    if (tNorm.isEmpty() || cNorm.isEmpty()) return 0.0
+    if (tNorm == cNorm) return 1.0
+    val direct = symmetricTokenScore(tNorm, cNorm)
+    val articleFree = symmetricTokenScore(stripLeadingArticle(tNorm), stripLeadingArticle(cNorm))
+    val crossScript = crossScriptSkeletonScore(cleanTitleForSearch(target), cleanTitleForSearch(candidate))
+    return maxOf(direct, articleFree * 0.98, crossScript)
+  }
+
+  internal fun artistSimilarityScore(target: String, candidate: String): Double {
+    val tNorm = stripLeadingArticle(normalizeArabicAndText(target.replace(ARTIST_TOPIC_REGEX, "")))
+    val cNorm = stripLeadingArticle(normalizeArabicAndText(candidate.replace(ARTIST_TOPIC_REGEX, "")))
+    if (tNorm.isEmpty() || cNorm.isEmpty()) return 0.0
+    if (tNorm == cNorm) return 1.0
+
+    val tEntities = splitArtistEntities(target)
+    val cEntities = splitArtistEntities(candidate)
+    if (tEntities.isNotEmpty() && cEntities.isNotEmpty()) {
+      // Exact collaborator entity match (e.g., "Drake, Future" vs "Drake" or "Drake feat. Rihanna")
+      val tSet = tEntities.toSet()
+      val cSet = cEntities.toSet()
+      if (tSet == cSet) return 1.0
+      val sharedEntities = tSet.intersect(cSet)
+      if (sharedEntities.isNotEmpty()) {
+        val primaryMatches = tEntities.first() in cSet || cEntities.first() in tSet
+        if (primaryMatches && (tSet.size > 1 || cSet.size > 1)) {
+          return 0.90
+        }
+      }
+      // Best pairwise score across multi-artist lists (never matches "Ahmed" with "Ahmed Saad" because neither contains a separator)
+      var bestPair = 0.0
+      for (t in tEntities) {
+        for (c in cEntities) {
+          val pairScore = maxOf(
+            symmetricTokenScore(t, c),
+            crossScriptSkeletonScore(t, c)
+          )
+          if (pairScore > bestPair) bestPair = pairScore
+        }
+      }
+      if (bestPair >= 0.90 && (tEntities.size > 1 || cEntities.size > 1)) {
+        return bestPair * 0.94
+      }
+      if (tEntities.size == 1 && cEntities.size == 1) {
+        return bestPair
+      }
+    }
+
+    return maxOf(
+      symmetricTokenScore(tNorm, cNorm),
+      crossScriptSkeletonScore(target, candidate)
+    )
+  }
+
+  internal fun albumSimilarityScore(targetAlbum: String, candidateAlbum: String): Double {
+    if (isGenericAlbum(targetAlbum) || isGenericAlbum(candidateAlbum)) return -1.0
+    val tNorm = normalizeArabicAndText(cleanTitleForSearch(targetAlbum))
+    val cNorm = normalizeArabicAndText(cleanTitleForSearch(candidateAlbum))
+    if (tNorm.isEmpty() || cNorm.isEmpty()) return -1.0
+    if (tNorm == cNorm) return 1.0
+    return maxOf(
+      symmetricTokenScore(tNorm, cNorm),
+      crossScriptSkeletonScore(cleanTitleForSearch(targetAlbum), cleanTitleForSearch(candidateAlbum))
+    )
   }
 
   internal fun hasArabicScript(text: String): Boolean = ARABIC_SCRIPT_REGEX.containsMatchIn(text)
 
+  internal fun isLikelyArabicArtist(rawArtist: String): Boolean {
+    if (rawArtist.isBlank()) return false
+    if (hasArabicScript(rawArtist)) return true
+    return splitArtistEntities(rawArtist).any { it in LIKELY_ARABIC_ARTISTS }
+  }
+
+  internal fun isLikelyArabicTitle(rawTitle: String): Boolean {
+    if (rawTitle.isBlank()) return false
+    if (hasArabicScript(rawTitle)) return true
+    val clean = cleanTitleForSearch(rawTitle)
+    if (ARABIZI_TOKEN_REGEX.containsMatchIn(clean)) return true
+    val tokens = normalizeArabicAndText(clean).split(' ').filter { it.isNotEmpty() }
+    if (tokens.isEmpty()) return false
+    val hits = tokens.count { it in TRANSLITERATED_ARABIC_TITLE_TOKENS }
+    return hits >= 1 && (hits.toDouble() / tokens.size >= 0.40 || hits >= 2)
+  }
+
+  internal fun isLikelyArabicMetadata(rawArtist: String, rawTitle: String, rawAlbum: String = ""): Boolean {
+    return hasArabicScript(rawArtist) ||
+      hasArabicScript(rawTitle) ||
+      hasArabicScript(rawAlbum) ||
+      isLikelyArabicArtist(rawArtist) ||
+      isLikelyArabicTitle(rawTitle)
+  }
+
   internal fun isUnwantedTranslation(candidate: LrclibTrackResponse, rawTitle: String): Boolean {
-    val combined = "${candidate.trackName.orEmpty()} ${candidate.artistName.orEmpty()}"
+    val combined = "${candidate.trackName.orEmpty()} ${candidate.artistName.orEmpty()} ${candidate.albumName.orEmpty()}"
     return TRANSLATION_NOISE_REGEX.containsMatchIn(combined) &&
       !TRANSLATION_NOISE_REGEX.containsMatchIn(rawTitle)
   }
 
+  internal fun hasLrcTimestamps(text: String): Boolean {
+    return TIMESTAMP_REGEX.findAll(text).take(2).count() >= 2 ||
+      HOUR_TIMESTAMP_REGEX.findAll(text).take(2).count() >= 2
+  }
+
+  private fun isRomanizedArabicText(clean: String): Boolean {
+    if (ARABIC_SCRIPT_REGEX.containsMatchIn(clean)) return false
+    val tokens = WORD_TOKEN_REGEX.findAll(clean.lowercase()).map { it.value }.toList()
+    if (tokens.size < 4) return false
+    val arabiziMatches = ARABIZI_TOKEN_REGEX.findAll(clean).count()
+    if (arabiziMatches >= 2) return true
+    val romanHits = tokens.count { it in ROMANIZED_ARABIC_LYRIC_TOKENS }
+    val englishHits = tokens.count { it in ENGLISH_MARKERS }
+    val frenchHits = tokens.count { it in FRENCH_MARKERS }
+    return romanHits >= 3 && romanHits >= englishHits && romanHits >= frenchHits &&
+      romanHits.toFloat() / tokens.size.toFloat() >= 0.14f
+  }
+
+  private fun sampleRepresentativeLines(lines: List<String>, maxLines: Int = LANGUAGE_SAMPLE_LINES): List<String> {
+    val nonEmpty = lines.map { it.trim() }.filter { it.isNotEmpty() }
+    if (nonEmpty.size <= maxLines) return nonEmpty
+    val result = ArrayList<String>(maxLines)
+    val step = (nonEmpty.size - 1).toDouble() / (maxLines - 1).coerceAtLeast(1)
+    var lastIdx = -1
+    for (i in 0 until maxLines) {
+      val idx = (i * step).toInt().coerceIn(0, nonEmpty.lastIndex)
+      if (idx != lastIdx) {
+        result.add(nonEmpty[idx])
+        lastIdx = idx
+      }
+    }
+    return result
+  }
+
   /**
-   * Lightweight language detector inspecting the first 3–5 non-empty lines of a lyric block.
-   * Returns ISO-like code: "ar", "fr", "es", "de", "it", "pt", "en", "ja", "ko", "zh", "ru", or "und".
+   * Lightweight language detector sampling evenly distributed lines across a lyric block.
+   * Returns ISO-like code: "ar", "ar-Latn", "fr", "es", "de", "it", "pt", "en", "ja", "ko", "zh", "ru", or "und".
    */
   internal fun detectLanguageFromLines(lines: List<String>): String {
-    val sample = lines.map { it.trim() }.filter { it.isNotEmpty() }.take(LANGUAGE_SAMPLE_LINES)
+    val sample = sampleRepresentativeLines(lines)
     if (sample.isEmpty()) return "und"
     val joined = sample.joinToString(" ")
     return detectLanguageFromText(joined)
@@ -432,7 +755,9 @@ object LyricsRepository {
 
     val totalLetters = clean.count { it.isLetter() }.coerceAtLeast(1)
     val arabicCount = ARABIC_SCRIPT_REGEX.findAll(clean).count()
-    if (arabicCount >= 3 && arabicCount.toFloat() / totalLetters >= 0.30f) return "ar"
+    val arabicRatio = arabicCount.toFloat() / totalLetters
+    // Recognize Arabic even in bilingual tracks with an English intro/chorus
+    if ((arabicCount >= 3 && arabicRatio >= 0.30f) || (arabicCount >= 6 && arabicRatio >= 0.20f)) return "ar"
 
     val kanaCount = JAPANESE_KANA_REGEX.findAll(clean).count()
     if (kanaCount >= 2) return "ja"
@@ -447,6 +772,8 @@ object LyricsRepository {
     if (cyrillicCount >= 3 && cyrillicCount.toFloat() / totalLetters >= 0.30f) return "ru"
 
     if (!LATIN_SCRIPT_REGEX.containsMatchIn(clean)) return "und"
+
+    if (isRomanizedArabicText(clean)) return "ar-Latn"
 
     val tokens = WORD_TOKEN_REGEX.findAll(clean.lowercase())
       .map { it.value }
@@ -481,11 +808,12 @@ object LyricsRepository {
 
   internal fun inferExpectedLanguageFromMetadata(
     rawArtist: String,
-    rawTitle: String
+    rawTitle: String,
+    rawAlbum: String = ""
   ): String {
-    val combined = "$rawTitle $rawArtist".trim()
+    val combined = "$rawTitle $rawArtist $rawAlbum".trim()
     if (combined.isEmpty()) return "und"
-    if (hasArabicScript(rawTitle) || hasArabicScript(rawArtist)) return "ar"
+    if (hasArabicScript(rawTitle) || hasArabicScript(rawArtist) || hasArabicScript(rawAlbum)) return "ar"
     if (JAPANESE_KANA_REGEX.containsMatchIn(rawTitle)) return "ja"
     if (HANGUL_REGEX.containsMatchIn(rawTitle)) return "ko"
     if (CJK_REGEX.containsMatchIn(rawTitle)) return "zh"
@@ -496,7 +824,7 @@ object LyricsRepository {
     if (PORTUGUESE_DIACRITICS.containsMatchIn(rawTitle)) return "pt"
     // Check strong lexical cues in the title itself
     val titleLang = detectLanguageFromText(rawTitle)
-    return if (titleLang != "en") titleLang else "und"
+    return if (titleLang != "en" && titleLang != "ar-Latn") titleLang else "und"
   }
 
   internal fun isLanguageCompatible(
@@ -521,6 +849,33 @@ object LyricsRepository {
     return true to detected
   }
 
+  private fun extractLyricsForMode(item: LrclibTrackResponse, requireSynced: Boolean): Pair<String, Boolean>? {
+    if (requireSynced) {
+      val synced = item.syncedLyrics?.takeIf { it.isNotBlank() && parseLrc(it).isNotEmpty() }
+      if (synced != null) return synced to true
+      // Some LRCLIB uploads accidentally store LRC-timestamped lyrics in plainLyrics
+      val embedded = item.plainLyrics?.takeIf { it.isNotBlank() && hasLrcTimestamps(it) && parseLrc(it).size >= 2 }
+      if (embedded != null) return embedded to true
+      return null
+    }
+    val plain = item.plainLyrics?.takeIf { it.isNotBlank() } ?: return null
+    return plain to hasLrcTimestamps(plain)
+  }
+
+  private fun stripLrcMarkupForLanguage(raw: String): List<String> {
+    return raw.lineSequence()
+      .map { it.replace(INVISIBLE_EDGE_CHARS_REGEX, "") }
+      .filter { it.isNotEmpty() && !LRC_TAG_LINE_REGEX.matches(it) }
+      .map { line ->
+        line.replace(HOUR_TIMESTAMP_REGEX, " ")
+          .replace(TIMESTAMP_REGEX, " ")
+          .replace(INLINE_WORD_TIMESTAMP_REGEX, "")
+          .trim()
+      }
+      .filter { it.isNotEmpty() }
+      .toList()
+  }
+
   internal fun scoreCandidate(
     item: LrclibTrackResponse,
     targetTitle: String,
@@ -528,10 +883,12 @@ object LyricsRepository {
     targetDurationSec: Long?,
     requireSynced: Boolean,
     rawInputTitle: String = targetTitle,
-    rawInputArtist: String = targetArtist
+    rawInputArtist: String = targetArtist,
+    targetAlbum: String = "",
+    rawInputAlbum: String = targetAlbum
   ): Double {
-    val lyricsField = if (requireSynced) item.syncedLyrics else item.plainLyrics
-    if (lyricsField.isNullOrBlank()) return -1.0
+    val lyricsPayload = extractLyricsForMode(item, requireSynced) ?: return -1.0
+    val rawLyricsText = lyricsPayload.first
 
     // Hard-exclude unwanted translation/English version tags when metadata does not request them
     if (isUnwantedTranslation(item, rawInputTitle)) {
@@ -539,53 +896,106 @@ object LyricsRepository {
       return -1.0
     }
 
-    val titleScore = tokenOverlapScore(targetTitle, item.trackName.orEmpty())
-    if (titleScore < 0.34) return -1.0
+    val titleScore = titleSimilarityScore(targetTitle, item.trackName.orEmpty())
+    if (titleScore < 0.55) return -1.0
 
-    val artistScore = if (targetArtist.isNotBlank()) {
-      tokenOverlapScore(targetArtist, item.artistName.orEmpty())
+    val cleanTargetArtist = stripArtistSuffixesOnly(targetArtist)
+    val hasTargetArtist = cleanTargetArtist.isNotBlank()
+    val artistScore = if (hasTargetArtist) {
+      artistSimilarityScore(cleanTargetArtist, item.artistName.orEmpty())
     } else {
-      0.45
+      0.50
     }
 
-    val durationDiff = if (targetDurationSec != null && targetDurationSec > 0L && item.duration != null) {
+    val durationDiff = if (targetDurationSec != null && targetDurationSec > 0L && item.duration != null && item.duration > 0.0) {
       abs(item.duration - targetDurationSec.toDouble())
     } else {
       null
     }
 
-    if (targetArtist.isNotBlank() && artistScore < 0.35 && !(titleScore >= 0.90 && durationDiff != null && durationDiff <= 3.0)) {
+    // Strict artist guard: never return another artist's song just because title & duration coincide
+    if (hasTargetArtist && artistScore < 0.60) {
       return -1.0
     }
-    if (durationDiff != null && durationDiff > 20.0 && artistScore < 0.75) {
+    if (!hasTargetArtist && !(titleScore >= 0.90 && durationDiff != null && durationDiff <= 3.0)) {
+      return -1.0
+    }
+
+    // Strict duration guard: reject different tracks sharing the same artist and title
+    if (durationDiff != null && durationDiff > MAX_DURATION_DIFF_SEC) {
+      return -1.0
+    }
+
+    val albumScore = albumSimilarityScore(targetAlbum, item.albumName.orEmpty())
+    if (albumScore == 0.0 && durationDiff != null && durationDiff > 8.0) {
       return -1.0
     }
 
     val durationScore = if (durationDiff != null) {
       when {
         durationDiff <= DURATION_TOLERANCE_SEC -> 1.0
-        durationDiff <= 5.0 -> 0.86
-        durationDiff <= 10.0 -> 0.60
-        durationDiff <= 20.0 -> 0.28
-        else -> 0.0
+        durationDiff <= 4.0 -> 0.90
+        durationDiff <= 8.0 -> 0.62
+        durationDiff <= 12.0 -> 0.30
+        else -> 0.10
       }
     } else {
-      0.35
+      0.38
     }
 
     var total = titleScore * 0.35 + artistScore * 0.40 + durationScore * 0.25
 
-    val metadataHasArabic = hasArabicScript(rawInputArtist) || hasArabicScript(rawInputTitle)
-    val lyricsHasArabic = hasArabicScript(lyricsField)
-    if (metadataHasArabic) {
-      total += if (lyricsHasArabic) 0.30 else -0.35
-    } else if (lyricsHasArabic && !LATIN_SCRIPT_REGEX.containsMatchIn(lyricsField.take(120))) {
-      if (artistScore >= 0.65 && (durationDiff == null || durationDiff <= 8.0)) {
-        total += 0.12
+    // Reward exact album matches and gently penalize conflicting albums
+    if (albumScore >= 0.75) {
+      total += 0.18
+    } else if (albumScore in 0.0..0.20) {
+      total -= if (durationDiff != null && durationDiff > 5.0) 0.18 else 0.10
+    }
+
+    val cleanLines = stripLrcMarkupForLanguage(rawLyricsText)
+    val detectedLang = detectLanguageFromLines(cleanLines)
+    val explicitArabicMeta = hasArabicScript(rawInputArtist) || hasArabicScript(rawInputTitle) || hasArabicScript(rawInputAlbum)
+    val likelyArabicMeta = explicitArabicMeta || isLikelyArabicMetadata(rawInputArtist, rawInputTitle, rawInputAlbum)
+
+    when {
+      explicitArabicMeta -> {
+        total += when (detectedLang) {
+          "ar" -> 0.35
+          "ar-Latn" -> -0.15
+          else -> -0.45
+        }
+      }
+      likelyArabicMeta -> {
+        total += when (detectedLang) {
+          "ar" -> 0.35
+          "ar-Latn" -> -0.12
+          "en" -> -0.25
+          else -> 0.0
+        }
+      }
+      detectedLang == "ar-Latn" -> {
+        // Slightly prefer real Arabic script over Arabizi even for unknown artists
+        total -= 0.10
       }
     }
 
     return total
+  }
+
+  private fun deduplicateCandidates(candidates: List<LrclibTrackResponse>): List<LrclibTrackResponse> {
+    val seen = HashSet<String>()
+    val result = ArrayList<LrclibTrackResponse>(candidates.size)
+    for (c in candidates) {
+      val key = if (c.id != null) {
+        "id:${c.id}"
+      } else {
+        "${c.artistName.orEmpty().lowercase()}|${c.trackName.orEmpty().lowercase()}|${c.albumName.orEmpty().lowercase()}|${c.duration?.toLong() ?: -1L}|${c.syncedLyrics?.take(48).orEmpty()}|${c.plainLyrics?.take(48).orEmpty()}"
+      }
+      if (seen.add(key)) {
+        result.add(c)
+      }
+    }
+    return result
   }
 
   internal fun pickBestScoredResult(
@@ -594,83 +1004,106 @@ object LyricsRepository {
     targetArtist: String,
     targetDurationSec: Long?,
     rawInputTitle: String,
-    rawInputArtist: String
+    rawInputArtist: String,
+    targetAlbum: String = "",
+    rawInputAlbum: String = targetAlbum
   ): Pair<LyricsResult, Double>? {
-    val list = candidates.orEmpty()
+    val list = deduplicateCandidates(candidates.orEmpty())
     if (list.isEmpty()) return null
 
-    val expectedLang = inferExpectedLanguageFromMetadata(rawInputArtist, rawInputTitle)
+    val expectedLang = inferExpectedLanguageFromMetadata(rawInputArtist, rawInputTitle, rawInputAlbum)
+    val likelyArabicMeta = isLikelyArabicMetadata(rawInputArtist, rawInputTitle, rawInputAlbum)
 
-    // Rank synced candidates descending and validate language on first 3–5 non-empty lines
-    val rankedSynced = list
-      .map {
-        it to scoreCandidate(
-          item = it,
-          targetTitle = targetTitle,
-          targetArtist = targetArtist,
-          targetDurationSec = targetDurationSec,
-          requireSynced = true,
-          rawInputTitle = rawInputTitle,
-          rawInputArtist = rawInputArtist
+    fun evaluateCandidates(requireSynced: Boolean, minScore: Double): List<Triple<LyricsResult, Double, LrclibTrackResponse>> {
+      val scored = list
+        .map {
+          it to scoreCandidate(
+            item = it,
+            targetTitle = targetTitle,
+            targetArtist = targetArtist,
+            targetDurationSec = targetDurationSec,
+            requireSynced = requireSynced,
+            rawInputTitle = rawInputTitle,
+            rawInputArtist = rawInputArtist,
+            targetAlbum = targetAlbum,
+            rawInputAlbum = rawInputAlbum
+          )
+        }
+        .filter { it.second >= minScore }
+        .sortedByDescending { it.second }
+
+      val valid = ArrayList<Triple<LyricsResult, Double, LrclibTrackResponse>>()
+      for ((candidate, score) in scored) {
+        val payload = extractLyricsForMode(candidate, requireSynced) ?: continue
+        val rawText = payload.first
+        val isActuallySynced = payload.second
+        val parsed = if (isActuallySynced) parseLrc(rawText) else parsePlainLyrics(rawText)
+        if (parsed.isEmpty()) continue
+
+        val (compatible, detectedLang) = isLanguageCompatible(expectedLang, parsed, rawInputTitle)
+        if (!compatible) {
+          Log.i(TAG, "Rejected candidate due to language mismatch: expected=$expectedLang detected=$detectedLang track=${candidate.trackName}")
+          continue
+        }
+        valid.add(
+          Triple(
+            LyricsResult(
+              lines = parsed,
+              isSynced = isActuallySynced,
+              source = "LRCLIB",
+              languageCode = detectedLang,
+              rawLrc = if (isActuallySynced) rawText else "",
+              rawPlain = candidate.plainLyrics.orEmpty()
+            ),
+            score,
+            candidate
+          )
         )
       }
-      .filter { it.second >= 0.52 }
-      .sortedByDescending { it.second }
+      if (valid.isEmpty()) return emptyList()
 
-    for ((candidate, score) in rankedSynced) {
-      val rawLrc = candidate.syncedLyrics ?: continue
-      val parsed = parseLrc(rawLrc)
-      if (parsed.isEmpty()) continue
-      val (compatible, detectedLang) = isLanguageCompatible(expectedLang, parsed, rawInputTitle)
-      if (!compatible) {
-        Log.i(TAG, "Rejected synced candidate due to language mismatch: expected=$expectedLang detected=$detectedLang track=${candidate.trackName}")
-        continue
+      // For Arabic/likely-Arabic metadata, Arabic script beats romanized Arabic and English translations
+      // For neutral metadata, consensus among matching entries prevents stray fan-translations from winning
+      val langCounts = valid.groupingBy { it.first.languageCode }.eachCount()
+      val adjusted = valid.map { (res, score, cand) ->
+        var adjScore = score
+        if (!likelyArabicMeta && expectedLang == "und" && res.languageCode != "und") {
+          val count = langCounts[res.languageCode] ?: 0
+          val dominantCount = langCounts.values.maxOrNull() ?: 0
+          if (count >= 2 && count == dominantCount && langCounts.size > 1) {
+            adjScore += 0.08
+          }
+        }
+        Triple(res, adjScore, cand)
       }
-      return LyricsResult(
-        lines = parsed,
-        isSynced = true,
-        source = "LRCLIB",
-        languageCode = detectedLang,
-        rawLrc = rawLrc,
-        rawPlain = candidate.plainLyrics.orEmpty()
-      ) to score
+      return adjusted.sortedWith(
+        compareByDescending<Triple<LyricsResult, Double, LrclibTrackResponse>> {
+          if (likelyArabicMeta && it.first.languageCode == "ar") 1 else 0
+        }.thenByDescending { it.second }
+      )
     }
 
-    // Fallback to plain lyrics candidates passing the same language check
-    val rankedPlain = list
-      .map {
-        it to scoreCandidate(
-          item = it,
-          targetTitle = targetTitle,
-          targetArtist = targetArtist,
-          targetDurationSec = targetDurationSec,
-          requireSynced = false,
-          rawInputTitle = rawInputTitle,
-          rawInputArtist = rawInputArtist
-        )
-      }
-      .filter { it.second >= 0.58 }
-      .sortedByDescending { it.second }
+    val validSynced = evaluateCandidates(requireSynced = true, minScore = 0.65)
+    val bestSynced = validSynced.firstOrNull()
 
-    for ((candidate, score) in rankedPlain) {
-      val rawPlain = candidate.plainLyrics ?: continue
-      val parsedPlain = parsePlainLyrics(rawPlain)
-      if (parsedPlain.isEmpty()) continue
-      val (compatible, detectedLang) = isLanguageCompatible(expectedLang, parsedPlain, rawInputTitle)
-      if (!compatible) {
-        Log.i(TAG, "Rejected plain candidate due to language mismatch: expected=$expectedLang detected=$detectedLang track=${candidate.trackName}")
-        continue
-      }
-      return LyricsResult(
-        lines = parsedPlain,
-        isSynced = false,
-        source = "LRCLIB",
-        languageCode = detectedLang,
-        rawPlain = rawPlain
-      ) to score
+    // If a song is likely Arabic and we only found an unlabeled English synced version,
+    // check whether a genuine Arabic plain version exists before accepting English.
+    if (bestSynced != null && (!likelyArabicMeta || bestSynced.first.languageCode == "ar")) {
+      return bestSynced.first to bestSynced.second
     }
 
-    return null
+    val validPlain = evaluateCandidates(requireSynced = false, minScore = 0.70)
+    val bestArabicPlain = validPlain.firstOrNull { it.first.languageCode == "ar" }
+    if (likelyArabicMeta && bestArabicPlain != null && bestSynced?.first?.languageCode != "ar") {
+      return bestArabicPlain.first to bestArabicPlain.second
+    }
+
+    if (bestSynced != null) {
+      return bestSynced.first to bestSynced.second
+    }
+
+    val bestPlain = validPlain.firstOrNull() ?: return null
+    return bestPlain.first to bestPlain.second
   }
 
   private fun normalizeForKey(raw: String): String {
@@ -709,22 +1142,31 @@ object LyricsRepository {
     }
   }
 
-  fun getCachedResult(artist: String, title: String, durationMs: Long = 0L): LyricsResult? {
+  fun getCachedResult(artist: String, title: String, durationMs: Long = 0L, album: String = ""): LyricsResult? {
     val durationSec = (durationMs / 1000L).coerceAtLeast(0L)
-    val diskKey = buildDiskCacheKey(artist, title, durationMs)
+    val diskKey = buildDiskCacheKey(artist, title, durationMs, album)
     getValidCachedEntry(diskKey, durationSec)?.let { return it.result }
-    return getValidCachedEntry(buildCacheKey(artist, title), durationSec)?.result
+    if (album.isNotBlank()) {
+      val noAlbumKey = buildDiskCacheKey(artist, title, durationMs)
+      getValidCachedEntry(noAlbumKey, durationSec)?.let { return it.result }
+    }
+    if (durationSec == 0L && album.isBlank()) {
+      return getValidCachedEntry(buildCacheKey(artist, title), durationSec)?.result
+    }
+    return null
   }
 
   fun getCachedLyrics(artist: String, title: String): List<LyricLine>? {
     return getCachedResult(artist, title)?.lines
   }
 
-  fun removeFromCache(artist: String, title: String, durationMs: Long = 0L) {
+  fun removeFromCache(artist: String, title: String, durationMs: Long = 0L, album: String = "") {
     val baseKey = buildCacheKey(artist, title)
-    val diskKey = buildDiskCacheKey(artist, title, durationMs)
+    val noAlbumKey = buildDiskCacheKey(artist, title, durationMs)
+    val diskKey = buildDiskCacheKey(artist, title, durationMs, album)
     synchronized(cacheLock) {
       cache.remove(baseKey)
+      cache.remove(noAlbumKey)
       cache.remove(diskKey)
     }
     val dao = lyricsDao
@@ -732,7 +1174,8 @@ object LyricsRepository {
       ioScope.launch {
         runCatching {
           dao.deleteByKey(diskKey)
-          if (diskKey != baseKey) dao.deleteByKey(baseKey)
+          if (noAlbumKey != diskKey) dao.deleteByKey(noAlbumKey)
+          if (baseKey != diskKey && baseKey != noAlbumKey) dao.deleteByKey(baseKey)
         }.onFailure { err ->
           Log.w(TAG, "Failed to delete lyrics cache entry from Room", err)
         }
@@ -751,15 +1194,27 @@ object LyricsRepository {
     }
   }
 
-  private suspend fun readFromRoomCache(diskKey: String, baseKey: String): LyricsResult? {
+  private suspend fun readFromRoomCache(
+    diskKey: String,
+    noAlbumKey: String,
+    baseKey: String,
+    durationSec: Long,
+    album: String
+  ): LyricsResult? {
     val dao = lyricsDao ?: return null
     val now = clockMsProvider()
     val entity = runCatching {
-      dao.getByKey(diskKey) ?: if (diskKey != baseKey) dao.getByKey(baseKey) else null
+      dao.getByKey(diskKey)
+        ?: if (noAlbumKey != diskKey) dao.getByKey(noAlbumKey) else null
+        ?: if (durationSec == 0L && album.isBlank() && baseKey != noAlbumKey) dao.getByKey(baseKey) else null
     }.onFailure { err ->
       if (err is CancellationException) throw err
       Log.w(TAG, "Room lyrics read failed for $diskKey", err)
     }.getOrNull() ?: return null
+
+    if (durationSec > 0L && entity.durationSec > 0L && abs(entity.durationSec - durationSec) > 3L) {
+      return null
+    }
 
     if (entity.isNegative) {
       return if (now - entity.cachedAtMs <= NEGATIVE_CACHE_TTL_MS) {
@@ -769,20 +1224,22 @@ object LyricsRepository {
       }
     }
 
-    val lines = if (entity.isSynced && entity.lrcContent.isNotBlank()) {
-      parseLrc(entity.lrcContent)
-    } else {
-      parsePlainLyrics(entity.plainContent)
+    val embeddedSynced = !entity.isSynced && entity.plainContent.isNotBlank() && hasLrcTimestamps(entity.plainContent)
+    val lines = when {
+      entity.isSynced && entity.lrcContent.isNotBlank() -> parseLrc(entity.lrcContent)
+      embeddedSynced -> parseLrc(entity.plainContent)
+      else -> parsePlainLyrics(entity.plainContent)
     }
     if (lines.isEmpty()) return null
-    Log.d(TAG, "Room offline cache HIT key=$diskKey synced=${entity.isSynced} lang=${entity.detectedLanguage}")
+    val effectiveSynced = (entity.isSynced && entity.lrcContent.isNotBlank()) || (embeddedSynced && lines.size >= 2)
+    Log.d(TAG, "Room offline cache HIT key=$diskKey synced=$effectiveSynced lang=${entity.detectedLanguage}")
     return LyricsResult(
       lines = lines,
-      isSynced = entity.isSynced && entity.lrcContent.isNotBlank(),
+      isSynced = effectiveSynced,
       source = entity.sourceName.ifBlank { "Room" },
       languageCode = entity.detectedLanguage.ifBlank { "und" },
       fromCache = true,
-      rawLrc = entity.lrcContent,
+      rawLrc = if (entity.lrcContent.isNotBlank()) entity.lrcContent else if (effectiveSynced) entity.plainContent else "",
       rawPlain = entity.plainContent
     )
   }
@@ -830,37 +1287,49 @@ object LyricsRepository {
   suspend fun fetchSyncedLyrics(
     artist: String,
     title: String,
-    durationMs: Long
+    durationMs: Long,
+    album: String = ""
   ): List<LyricLine> {
-    return fetchLyricsResult(artist, title, durationMs).lines
+    return fetchLyricsResult(artist, title, durationMs, bypassCache = false, album = album).lines
   }
 
   suspend fun fetchLyricsResult(
     artist: String,
     title: String,
     durationMs: Long,
-    bypassCache: Boolean = false
+    bypassCache: Boolean = false,
+    album: String = ""
   ): LyricsResult {
     val rawArtist = artist.trim()
     val rawTitle = title.trim()
+    val rawAlbum = album.trim()
     if (!isQueryableTitle(rawTitle)) {
       return LyricsResult.EMPTY
     }
 
     val durationSec = (durationMs / 1000L).coerceAtLeast(0L)
     val baseKey = buildCacheKey(rawArtist, rawTitle)
-    val diskKey = buildDiskCacheKey(rawArtist, rawTitle, durationMs)
+    val noAlbumKey = buildDiskCacheKey(rawArtist, rawTitle, durationMs)
+    val diskKey = buildDiskCacheKey(rawArtist, rawTitle, durationMs, rawAlbum)
 
     if (!bypassCache) {
       getValidCachedEntry(diskKey, durationSec)?.let {
         Log.d(TAG, "Memory cache HIT key=$diskKey")
         return it.result.copy(fromCache = it.result.isNotEmpty)
       }
-      getValidCachedEntry(baseKey, durationSec)?.let {
-        Log.d(TAG, "Memory base cache HIT key=$baseKey")
-        return it.result.copy(fromCache = it.result.isNotEmpty)
+      if (noAlbumKey != diskKey) {
+        getValidCachedEntry(noAlbumKey, durationSec)?.let {
+          Log.d(TAG, "Memory duration cache HIT key=$noAlbumKey")
+          return it.result.copy(fromCache = it.result.isNotEmpty)
+        }
       }
-      readFromRoomCache(diskKey, baseKey)?.let { diskHit ->
+      if (durationSec == 0L && rawAlbum.isBlank()) {
+        getValidCachedEntry(baseKey, durationSec)?.let {
+          Log.d(TAG, "Memory base cache HIT key=$baseKey")
+          return it.result.copy(fromCache = it.result.isNotEmpty)
+        }
+      }
+      readFromRoomCache(diskKey, noAlbumKey, baseKey, durationSec, rawAlbum)?.let { diskHit ->
         synchronized(cacheLock) {
           cache[diskKey] = CacheEntry(diskHit, clockMsProvider(), durationSec)
         }
@@ -896,7 +1365,7 @@ object LyricsRepository {
         }
       }
       else -> {
-        fetchFromCascade(rawArtist, rawTitle, durationMs)
+        fetchFromCascade(rawArtist, rawTitle, durationMs, rawAlbum)
       }
     }
 
@@ -906,7 +1375,9 @@ object LyricsRepository {
         val now = clockMsProvider()
         synchronized(cacheLock) {
           cache[diskKey] = CacheEntry(result = fetchedResult, cachedAtMs = now, durationSec = durationSec)
-          cache[baseKey] = CacheEntry(result = fetchedResult, cachedAtMs = now, durationSec = durationSec)
+          if (durationSec == 0L && rawAlbum.isBlank()) {
+            cache[baseKey] = CacheEntry(result = fetchedResult, cachedAtMs = now, durationSec = durationSec)
+          }
         }
         if (resultOverride == null && listOverride == null) {
           writeToRoomCache(diskKey, rawArtist, rawTitle, durationMs, fetchedResult)
@@ -920,85 +1391,57 @@ object LyricsRepository {
   private suspend fun fetchFromCascade(
     rawArtist: String,
     rawTitle: String,
-    durationMs: Long
+    durationMs: Long,
+    rawAlbum: String = ""
   ): LyricsResult? = withContext(Dispatchers.IO) {
     val durationSec = (durationMs / 1000L).takeIf { it > 0L }
     val cleanTitle = cleanTitleForSearch(rawTitle)
     val cleanArtist = cleanArtistForSearch(rawArtist)
-    val expectedLang = inferExpectedLanguageFromMetadata(rawArtist, rawTitle)
+    val scoringArtist = stripArtistSuffixesOnly(rawArtist)
+    val cleanAlbum = rawAlbum.takeIf { it.isNotBlank() && !isGenericAlbum(it) }?.let { cleanTitleForSearch(it) }.orEmpty()
+    val expectedLang = inferExpectedLanguageFromMetadata(rawArtist, rawTitle, rawAlbum)
+    val likelyArabicMeta = isLikelyArabicMetadata(rawArtist, rawTitle, rawAlbum)
     val splitPair = splitArtistAndTitleIfCombined(rawTitle, rawArtist)
     val attemptedQueries = mutableSetOf<String>()
+    val pooledCandidates = ArrayList<LrclibTrackResponse>()
     var sawTransientError = false
-    var bestSyncedResult: LyricsResult? = null
-    var bestSyncedScore = -1.0
-    var fallbackPlain: LyricsResult? = null
-    var fallbackPlainScore = -1.0
+    var swappedBestSynced: Pair<LyricsResult, Double>? = null
 
-    fun consider(candidate: Pair<LyricsResult, Double>?) {
-      if (candidate == null) return
-      val (res, score) = candidate
-      if (res.isSynced && res.isNotEmpty) {
-        if (score > bestSyncedScore) {
-          bestSyncedScore = score
-          bestSyncedResult = res
-        }
-      } else if (res.isNotEmpty) {
-        if (score > fallbackPlainScore) {
-          fallbackPlainScore = score
-          fallbackPlain = res
-        }
+    fun canFastReturn(res: Pair<LyricsResult, Double>?): Boolean {
+      if (res == null || !res.first.isSynced || res.first.isEmpty || res.second < 0.90) return false
+      val lang = res.first.languageCode
+      if (likelyArabicMeta) {
+        return lang == "ar"
       }
+      // For neutral Latin titles, avoid returning immediately on an Arabizi/ambiguous single GET entry
+      return expectedLang == "und" && lang == "en"
     }
 
-    suspend fun tryDirectGet(a: String, t: String): Pair<LyricsResult, Double>? {
+    suspend fun tryDirectGet(a: String, t: String, albumParam: String? = cleanAlbum.ifBlank { null }): Pair<LyricsResult, Double>? {
       if (a.isBlank() || t.isBlank()) return null
-      val key = "GET|$a|$t"
+      val key = "GET|$a|$t|${albumParam.orEmpty()}"
       if (!attemptedQueries.add(key)) return null
       return try {
-        val resp = lrclibService.getLyrics(artistName = a, trackName = t, durationSec = durationSec)
+        val resp = lrclibService.getLyrics(
+          artistName = a,
+          trackName = t,
+          albumName = albumParam,
+          durationSec = durationSec
+        )
         when {
           resp.isSuccessful -> {
             val body = resp.body() ?: return null
-            val syncedScore = scoreCandidate(body, t, a, durationSec, requireSynced = true, rawTitle, rawArtist)
-            val synced = if (syncedScore >= 0.50) {
-              body.syncedLyrics?.takeIf { it.isNotBlank() }?.let { parseLrc(it) }
-            } else null
-            if (!synced.isNullOrEmpty()) {
-              val (ok, lang) = isLanguageCompatible(expectedLang, synced, rawTitle)
-              if (ok) {
-                LyricsResult(
-                  lines = synced,
-                  isSynced = true,
-                  source = "LRCLIB",
-                  languageCode = lang,
-                  rawLrc = body.syncedLyrics.orEmpty(),
-                  rawPlain = body.plainLyrics.orEmpty()
-                ) to syncedScore
-              } else {
-                Log.i(TAG, "LRCLIB GET rejected due to language mismatch: expected=$expectedLang detected=$lang for $a - $t")
-                null
-              }
-            } else {
-              val plainScore = scoreCandidate(body, t, a, durationSec, requireSynced = false, rawTitle, rawArtist)
-              val plain = if (plainScore >= 0.55) {
-                body.plainLyrics?.takeIf { it.isNotBlank() }?.let { parsePlainLyrics(it) }
-              } else null
-              if (!plain.isNullOrEmpty()) {
-                val (ok, lang) = isLanguageCompatible(expectedLang, plain, rawTitle)
-                if (ok) {
-                  consider(
-                    LyricsResult(
-                      lines = plain,
-                      isSynced = false,
-                      source = "LRCLIB",
-                      languageCode = lang,
-                      rawPlain = body.plainLyrics.orEmpty()
-                    ) to plainScore
-                  )
-                }
-              }
-              null
-            }
+            pooledCandidates.add(body)
+            pickBestScoredResult(
+              candidates = listOf(body),
+              targetTitle = t,
+              targetArtist = if (scoringArtist.isNotBlank()) scoringArtist else a,
+              targetDurationSec = durationSec,
+              rawInputTitle = rawTitle,
+              rawInputArtist = rawArtist,
+              targetAlbum = cleanAlbum,
+              rawInputAlbum = rawAlbum
+            )
           }
           resp.code() == 404 -> {
             Log.d(TAG, "LRCLIB GET 404 for $a - $t (duration=${durationSec}s)")
@@ -1020,17 +1463,52 @@ object LyricsRepository {
       }
     }
 
-    suspend fun tryPairSearch(a: String, t: String): Pair<LyricsResult, Double>? {
+    suspend fun tryPairSearch(a: String, t: String, isSwapped: Boolean = false): Pair<LyricsResult, Double>? {
       if (a.isBlank() || t.isBlank()) return null
-      val key = "PAIR|$a|$t"
+      val key = "PAIR|$a|$t|$isSwapped"
       if (!attemptedQueries.add(key)) return null
       return try {
         val resp = lrclibService.searchLyrics(trackName = t, artistName = a)
         when {
           resp.isSuccessful -> {
-            val picked = pickBestScoredResult(resp.body(), t, a, durationSec, rawTitle, rawArtist)
-            consider(picked)
-            if (picked?.first?.isSynced == true) picked else null
+            val body = resp.body().orEmpty()
+            if (isSwapped) {
+              // Strictly verify swapped results so ambiguous title/artist words never match the wrong song
+              val strictPool = body.filter { cand ->
+                val titleSim = titleSimilarityScore(t, cand.trackName.orEmpty())
+                val artistSim = artistSimilarityScore(a, cand.artistName.orEmpty())
+                val durDiff = if (durationSec != null && cand.duration != null && cand.duration > 0.0) {
+                  abs(cand.duration - durationSec.toDouble())
+                } else null
+                titleSim >= 0.85 && artistSim >= 0.85 && (durDiff == null || durDiff <= 4.0)
+              }
+              val picked = pickBestScoredResult(
+                candidates = strictPool,
+                targetTitle = t,
+                targetArtist = a,
+                targetDurationSec = durationSec,
+                rawInputTitle = t,
+                rawInputArtist = a,
+                targetAlbum = cleanAlbum,
+                rawInputAlbum = rawAlbum
+              )
+              if (picked != null && picked.first.isSynced && (swappedBestSynced == null || picked.second > swappedBestSynced!!.second)) {
+                swappedBestSynced = picked
+              }
+              picked
+            } else {
+              pooledCandidates.addAll(body)
+              pickBestScoredResult(
+                candidates = pooledCandidates,
+                targetTitle = cleanTitle,
+                targetArtist = if (scoringArtist.isNotBlank()) scoringArtist else a,
+                targetDurationSec = durationSec,
+                rawInputTitle = rawTitle,
+                rawInputArtist = rawArtist,
+                targetAlbum = cleanAlbum,
+                rawInputAlbum = rawAlbum
+              )
+            }
           }
           resp.code() == 404 -> null
           else -> {
@@ -1057,9 +1535,18 @@ object LyricsRepository {
         val resp = lrclibService.searchLyricsQuery(query = trimmed)
         when {
           resp.isSuccessful -> {
-            val picked = pickBestScoredResult(resp.body(), targetTitle, targetArtist, durationSec, rawTitle, rawArtist)
-            consider(picked)
-            if (picked?.first?.isSynced == true) picked else null
+            val body = resp.body().orEmpty()
+            pooledCandidates.addAll(body)
+            pickBestScoredResult(
+              candidates = pooledCandidates,
+              targetTitle = targetTitle,
+              targetArtist = targetArtist,
+              targetDurationSec = durationSec,
+              rawInputTitle = rawTitle,
+              rawInputArtist = rawArtist,
+              targetAlbum = cleanAlbum,
+              rawInputAlbum = rawAlbum
+            )
           }
           resp.code() == 404 -> null
           else -> {
@@ -1084,19 +1571,22 @@ object LyricsRepository {
         when {
           resp.isSuccessful -> {
             val rawPlain = resp.body()?.lyrics?.trim().orEmpty()
-            val parsed = parsePlainLyrics(rawPlain)
+            val hasEmbedded = hasLrcTimestamps(rawPlain)
+            val parsed = if (hasEmbedded) parseLrc(rawPlain) else parsePlainLyrics(rawPlain)
             if (parsed.isEmpty()) return null
+            val effectiveSynced = hasEmbedded && parsed.size >= 2
             val (ok, lang) = isLanguageCompatible(expectedLang, parsed, rawTitle)
             if (!ok) {
               Log.i(TAG, "lyrics.ovh rejected due to language mismatch: expected=$expectedLang detected=$lang for $a - $t")
               return null
             }
-            Log.d(TAG, "lyrics.ovh fallback HIT for $a - $t (lang=$lang)")
+            Log.d(TAG, "lyrics.ovh fallback HIT for $a - $t (lang=$lang synced=$effectiveSynced)")
             LyricsResult(
               lines = parsed,
-              isSynced = false,
+              isSynced = effectiveSynced,
               source = "lyrics.ovh",
               languageCode = lang,
+              rawLrc = if (effectiveSynced) rawPlain else "",
               rawPlain = rawPlain
             )
           }
@@ -1119,66 +1609,97 @@ object LyricsRepository {
       }
     }
 
-    fun isStrongHit(pair: Pair<LyricsResult, Double>?): Boolean =
-      pair != null && pair.first.isSynced && pair.second >= 0.80
+    val effectiveTargetArtist = if (scoringArtist.isNotBlank()) scoringArtist else cleanArtist
 
-    // Primary Source: LRCLIB multi-strategy (synced preferred)
+    // Primary Source: LRCLIB multi-strategy (pool candidates so Arabic synced always beats English/romanized duplicates)
     if (isQueryableValue(rawArtist)) {
       val hit1 = tryDirectGet(rawArtist, rawTitle)
-      consider(hit1)
-      if (isStrongHit(hit1)) return@withContext hit1!!.first
+      if (canFastReturn(hit1)) return@withContext hit1!!.first
       if (cleanArtist != rawArtist || cleanTitle != rawTitle) {
-        val hit2 = tryDirectGet(cleanArtist, cleanTitle)
-        consider(hit2)
-        if (isStrongHit(hit2)) return@withContext hit2!!.first
+        val hit2 = tryDirectGet(cleanArtist, cleanTitle, albumParam = null)
+        if (canFastReturn(hit2)) return@withContext hit2!!.first
       }
     }
 
     if (cleanArtist.isNotBlank() && cleanTitle.isNotBlank()) {
       val hit = tryPairSearch(cleanArtist, cleanTitle)
-      if (isStrongHit(hit)) return@withContext hit!!.first
+      if (canFastReturn(hit)) return@withContext hit!!.first
+    }
+
+    // Retry with normalized Arabic (no diacritics, unified alef/ya/ha) when metadata uses Arabic script
+    if (hasArabicScript(cleanArtist) || hasArabicScript(cleanTitle)) {
+      val normArtist = normalizeArabicAndText(cleanArtist)
+      val normTitle = normalizeArabicAndText(cleanTitle)
+      if (normArtist.isNotBlank() && normTitle.isNotBlank() && (normArtist != cleanArtist || normTitle != cleanTitle)) {
+        val hitNorm = tryPairSearch(normArtist, normTitle)
+        if (canFastReturn(hitNorm)) return@withContext hitNorm!!.first
+      }
     }
 
     if (splitPair != null) {
       val (splitArtist, splitTitle) = splitPair
-      val hitGet = tryDirectGet(splitArtist, splitTitle)
-      consider(hitGet)
-      if (isStrongHit(hitGet)) return@withContext hitGet!!.first
+      val hitGet = tryDirectGet(splitArtist, splitTitle, albumParam = null)
+      if (canFastReturn(hitGet)) return@withContext hitGet!!.first
       val hitPair = tryPairSearch(splitArtist, splitTitle)
-      if (isStrongHit(hitPair)) return@withContext hitPair!!.first
+      if (canFastReturn(hitPair)) return@withContext hitPair!!.first
       val hitQ = tryQuerySearch("$splitArtist $splitTitle", splitTitle, splitArtist)
-      if (isStrongHit(hitQ)) return@withContext hitQ!!.first
-      val hitSwap = tryPairSearch(splitTitle, splitArtist)
-      if (isStrongHit(hitSwap)) return@withContext hitSwap!!.first
+      if (canFastReturn(hitQ)) return@withContext hitQ!!.first
+      tryPairSearch(splitTitle, splitArtist, isSwapped = true)
     }
 
     if (cleanArtist.isNotBlank() && cleanTitle.isNotBlank()) {
-      val hit = tryQuerySearch("$cleanArtist $cleanTitle", cleanTitle, cleanArtist)
-      if (isStrongHit(hit)) return@withContext hit!!.first
+      val hit = tryQuerySearch("$cleanArtist $cleanTitle", cleanTitle, effectiveTargetArtist)
+      if (canFastReturn(hit)) return@withContext hit!!.first
     }
 
+    // Search by title alone to catch cross-script Arabic/Latin entries; strict artist+duration check guards against wrong songs
     if (cleanTitle.isNotBlank()) {
-      val hit = tryQuerySearch(cleanTitle, cleanTitle, cleanArtist)
-      if (isStrongHit(hit)) return@withContext hit!!.first
+      val hit = tryQuerySearch(cleanTitle, cleanTitle, effectiveTargetArtist)
+      if (canFastReturn(hit)) return@withContext hit!!.first
     }
 
     if (cleanArtist.isNotBlank() && cleanTitle.isNotBlank()) {
-      val hit = tryPairSearch(cleanTitle, cleanArtist)
-      if (isStrongHit(hit)) return@withContext hit!!.first
+      tryPairSearch(cleanTitle, cleanArtist, isSwapped = true)
     }
 
-    bestSyncedResult?.let { return@withContext it }
+    val finalPooled = pickBestScoredResult(
+      candidates = pooledCandidates,
+      targetTitle = cleanTitle,
+      targetArtist = effectiveTargetArtist,
+      targetDurationSec = durationSec,
+      rawInputTitle = rawTitle,
+      rawInputArtist = rawArtist,
+      targetAlbum = cleanAlbum,
+      rawInputAlbum = rawAlbum
+    )
 
-    // Secondary Fallback Source: lyrics.ovh (plain text) before using weaker plain match
-    if (fallbackPlain == null && cleanArtist.isNotBlank() && cleanTitle.isNotBlank()) {
+    if (finalPooled != null && finalPooled.first.isSynced && (!likelyArabicMeta || finalPooled.first.languageCode == "ar")) {
+      return@withContext finalPooled.first
+    }
+    swappedBestSynced?.let { (res, _) ->
+      if (!likelyArabicMeta || res.languageCode == "ar") {
+        return@withContext res
+      }
+    }
+
+    // Keep genuine Arabic plain lyrics from LRCLIB over an unlabeled non-Arabic synced candidate
+    if (finalPooled != null && !finalPooled.first.isSynced && likelyArabicMeta && finalPooled.first.languageCode == "ar") {
+      return@withContext finalPooled.first
+    }
+    if (finalPooled != null && finalPooled.first.isSynced) {
+      return@withContext finalPooled.first
+    }
+    swappedBestSynced?.let { return@withContext it.first }
+
+    // Secondary Fallback Source: lyrics.ovh (plain text) before giving up
+    if (finalPooled == null && cleanArtist.isNotBlank() && cleanTitle.isNotBlank()) {
       tryLyricsOvhFallback(cleanArtist, cleanTitle)?.let { return@withContext it }
       if (splitPair != null) {
         tryLyricsOvhFallback(splitPair.first, splitPair.second)?.let { return@withContext it }
       }
     }
 
-    // Last resort: plain lyrics from LRCLIB
-    fallbackPlain?.let { return@withContext it }
+    finalPooled?.let { return@withContext it.first }
 
     // Do not negative-cache transient network / 5xx / 429 failures
     if (sawTransientError) null else LyricsResult.EMPTY
@@ -1187,8 +1708,8 @@ object LyricsRepository {
   fun parsePlainLyrics(plain: String): List<LyricLine> {
     if (plain.isBlank()) return emptyList()
     return plain.lineSequence()
-      .map { it.trim() }
-      .filter { it.isNotEmpty() }
+      .map { it.replace(INVISIBLE_EDGE_CHARS_REGEX, "") }
+      .filter { it.isNotEmpty() && !LRC_TAG_LINE_REGEX.matches(it) }
       .mapIndexed { idx, line -> LyricLine(timeMs = -(idx + 1L), text = line) }
       .toList()
   }
@@ -1201,36 +1722,54 @@ object LyricsRepository {
     val lines = lrc.lineSequence()
 
     for (rawLine in lines) {
-      val trimmed = rawLine.trim()
+      val trimmed = rawLine.replace(INVISIBLE_EDGE_CHARS_REGEX, "")
       if (trimmed.isEmpty()) continue
 
       val offsetMatch = OFFSET_REGEX.find(trimmed)
-      if (offsetMatch != null && !TIMESTAMP_REGEX.containsMatchIn(trimmed)) {
+      if (offsetMatch != null && !TIMESTAMP_REGEX.containsMatchIn(trimmed) && !HOUR_TIMESTAMP_REGEX.containsMatchIn(trimmed)) {
         offsetMs = offsetMatch.groupValues[1].toLongOrNull() ?: 0L
         continue
       }
 
-      val matches = TIMESTAMP_REGEX.findAll(trimmed).toList()
+      val hourMatches = HOUR_TIMESTAMP_REGEX.findAll(trimmed).toList()
+      val minMatches = TIMESTAMP_REGEX.findAll(trimmed).toList()
+      val isHourFormat = hourMatches.isNotEmpty()
+      val matches = if (isHourFormat) hourMatches else minMatches
       if (matches.isEmpty()) continue
 
-      val lyricText = trimmed.substring(matches.last().range.last + 1).trim()
+      val rawTextAfterTag = trimmed.substring(matches.last().range.last + 1)
+      val lyricText = rawTextAfterTag
+        .replace(INLINE_WORD_TIMESTAMP_REGEX, "")
+        .replace(INVISIBLE_EDGE_CHARS_REGEX, "")
+        .trim()
       if (lyricText.isEmpty()) continue
 
       for (match in matches) {
-        val minutes = match.groupValues[1].toLongOrNull() ?: continue
-        val seconds = match.groupValues[2].toLongOrNull() ?: continue
-        val fractionStr = match.groupValues.getOrNull(3).orEmpty()
-        val millis = when (fractionStr.length) {
-          0 -> 0L
-          1 -> (fractionStr.toLongOrNull() ?: 0L) * 100L
-          2 -> (fractionStr.toLongOrNull() ?: 0L) * 10L
-          else -> fractionStr.take(3).toLongOrNull() ?: 0L
+        val totalMs = if (isHourFormat) {
+          val hours = match.groupValues[1].toLongOrNull() ?: continue
+          val minutes = match.groupValues[2].toLongOrNull() ?: continue
+          val seconds = match.groupValues[3].toLongOrNull() ?: continue
+          val fractionStr = match.groupValues.getOrNull(4).orEmpty()
+          val millis = parseFractionMillis(fractionStr)
+          (hours * 3_600_000L + minutes * 60_000L + seconds * 1_000L + millis + offsetMs).coerceAtLeast(0L)
+        } else {
+          val minutes = match.groupValues[1].toLongOrNull() ?: continue
+          val seconds = match.groupValues[2].toLongOrNull() ?: continue
+          val fractionStr = match.groupValues.getOrNull(3).orEmpty()
+          val millis = parseFractionMillis(fractionStr)
+          (minutes * 60_000L + seconds * 1_000L + millis + offsetMs).coerceAtLeast(0L)
         }
-        val totalMs = (minutes * 60_000L + seconds * 1_000L + millis + offsetMs).coerceAtLeast(0L)
         parsed.add(LyricLine(timeMs = totalMs, text = lyricText))
       }
     }
 
     return parsed.sortedBy { it.timeMs }
+  }
+
+  private fun parseFractionMillis(fractionStr: String): Long = when (fractionStr.length) {
+    0 -> 0L
+    1 -> (fractionStr.toLongOrNull() ?: 0L) * 100L
+    2 -> (fractionStr.toLongOrNull() ?: 0L) * 10L
+    else -> fractionStr.take(3).toLongOrNull() ?: 0L
   }
 }

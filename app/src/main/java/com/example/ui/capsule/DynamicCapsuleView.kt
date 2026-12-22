@@ -391,13 +391,74 @@ private fun LiveSyncedLyricSubtitle(
   modifier: Modifier = Modifier
 ) {
   val liveLine by SyncedLyricsManager.currentLyricLine.collectAsState()
+  val liveLines by SyncedLyricsManager.lyricsLines.collectAsState()
+  val liveSynced by SyncedLyricsManager.isSynced.collectAsState()
   val isAutoHidden by SyncedLyricsManager.isAutoHidden.collectAsState()
   val nextLineAnimMs by SyncedLyricsManager.nextLineAnimDurationMs.collectAsState()
-  val activeLyric = if (enabled && !isAutoHidden && overrideText == null) {
+  val liveTrack by MediaSessionHolder.currentTrack.collectAsState()
+
+  val canEstimatePlain = enabled &&
+    !isAutoHidden &&
+    overrideText == null &&
+    !liveSynced &&
+    liveLines.isNotEmpty() &&
+    (liveTrack?.durationMs ?: 0L) > 0L
+
+  var estimatedPlainIndex by remember(liveLines, canEstimatePlain) {
+    val initial = if (canEstimatePlain && liveTrack != null && (liveTrack!!.isPlaying || liveTrack!!.currentPositionMs > 0L)) {
+      SyncedLyricsManager.estimatePlainLineIndex(
+        lines = liveLines,
+        positionMs = liveTrack!!.getEstimatedPositionMs(),
+        durationMs = liveTrack!!.durationMs
+      )
+    } else -1
+    mutableIntStateOf(initial)
+  }
+
+  LaunchedEffect(canEstimatePlain, liveLines, liveTrack) {
+    if (!canEstimatePlain) {
+      estimatedPlainIndex = -1
+      return@LaunchedEffect
+    }
+    val track = liveTrack ?: return@LaunchedEffect
+    estimatedPlainIndex = if (track.isPlaying || track.currentPositionMs > 0L) {
+      SyncedLyricsManager.estimatePlainLineIndex(
+        lines = liveLines,
+        positionMs = track.getEstimatedPositionMs(),
+        durationMs = track.durationMs
+      )
+    } else -1
+    if (!track.isPlaying) return@LaunchedEffect
+    while (isActive) {
+      delay(250L)
+      val latest = MediaSessionHolder.currentTrack.value ?: break
+      estimatedPlainIndex = SyncedLyricsManager.estimatePlainLineIndex(
+        lines = liveLines,
+        positionMs = latest.getEstimatedPositionMs(),
+        durationMs = latest.durationMs
+      )
+      if (!latest.isPlaying) break
+    }
+  }
+
+  val activeSyncedLyric = if (enabled && !isAutoHidden && overrideText == null) {
     liveLine?.takeIf { it.isNotBlank() }
   } else null
+  val activeEstimatedLyric = if (activeSyncedLyric == null && canEstimatePlain && estimatedPlainIndex in liveLines.indices) {
+    liveLines[estimatedPlainIndex].text.takeIf { it.isNotBlank() }
+  } else null
+  val activeLyric = activeSyncedLyric ?: activeEstimatedLyric
   val displayText = overrideText ?: activeLyric ?: fallbackText
   val displayNormalColor = overrideColor ?: normalColor
+  val effectiveAnimDurationMs = if (activeSyncedLyric != null) {
+    nextLineAnimMs
+  } else {
+    SyncedLyricsManager.computeEstimatedPlainAnimDurationMs(
+      lines = liveLines,
+      activeIndex = estimatedPlainIndex,
+      durationMs = liveTrack?.durationMs ?: 0L
+    )
+  }
   AnimatedLyricLineText(
     text = displayText,
     isLyricActive = activeLyric != null,
@@ -405,7 +466,7 @@ private fun LiveSyncedLyricSubtitle(
     lyricColor = lyricColor,
     fontSize = fontSize,
     normalFontWeight = if (overrideText != null) overrideFontWeight else normalFontWeight,
-    animDurationMs = nextLineAnimMs,
+    animDurationMs = effectiveAnimDurationMs,
     modifier = modifier
   )
 }

@@ -48,6 +48,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -73,10 +74,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.media.LyricLine
 import com.example.media.LyricsUiState
+import com.example.media.MediaSessionHolder
 import com.example.media.SyncedLyricsManager
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 private val SmoothLyricsEasing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
@@ -118,13 +121,67 @@ fun InteractiveLyricsPanel(
   val liveLoading by SyncedLyricsManager.isLoading.collectAsState()
   val uiState by SyncedLyricsManager.uiState.collectAsState()
   val nextLineAnimMs by SyncedLyricsManager.nextLineAnimDurationMs.collectAsState()
+  val liveTrack by MediaSessionHolder.currentTrack.collectAsState()
 
   val effectiveLines = lines ?: liveLines
   val effectiveIndex = currentLineIndex ?: liveIndex
   val effectiveAutoHidden = (isAutoHidden ?: liveAutoHidden) || extraAutoHidden
   val effectiveSynced = isSynced ?: liveSynced
   val effectiveLoading = isLoading ?: liveLoading
-  val animDurationMs = nextLineAnimMs.coerceIn(140, 320)
+
+  // When lyrics are plain (no LRC timestamps), drive smooth estimated animation from track playback progress
+  val shouldEstimatePlain = !effectiveSynced &&
+    effectiveLines.isNotEmpty() &&
+    !effectiveAutoHidden &&
+    (liveTrack?.durationMs ?: 0L) > 0L
+
+  var estimatedPlainIndex by remember(effectiveLines, shouldEstimatePlain) {
+    val initial = if (shouldEstimatePlain && liveTrack != null) {
+      SyncedLyricsManager.estimatePlainLineIndex(
+        lines = effectiveLines,
+        positionMs = liveTrack!!.getEstimatedPositionMs(),
+        durationMs = liveTrack!!.durationMs
+      )
+    } else -1
+    mutableIntStateOf(initial)
+  }
+
+  LaunchedEffect(shouldEstimatePlain, effectiveLines, liveTrack) {
+    if (!shouldEstimatePlain) {
+      estimatedPlainIndex = -1
+      return@LaunchedEffect
+    }
+    val track = liveTrack ?: return@LaunchedEffect
+    estimatedPlainIndex = SyncedLyricsManager.estimatePlainLineIndex(
+      lines = effectiveLines,
+      positionMs = track.getEstimatedPositionMs(),
+      durationMs = track.durationMs
+    )
+    if (!track.isPlaying) return@LaunchedEffect
+    while (isActive) {
+      delay(250L)
+      val latest = MediaSessionHolder.currentTrack.value ?: break
+      estimatedPlainIndex = SyncedLyricsManager.estimatePlainLineIndex(
+        lines = effectiveLines,
+        positionMs = latest.getEstimatedPositionMs(),
+        durationMs = latest.durationMs
+      )
+      if (!latest.isPlaying) break
+    }
+  }
+
+  val isEstimatedActive = shouldEstimatePlain && estimatedPlainIndex >= 0
+  val hasAnimatedTiming = effectiveSynced || isEstimatedActive
+  val displayIndex = if (effectiveSynced) effectiveIndex else estimatedPlainIndex
+  val animDurationMs = if (effectiveSynced) {
+    nextLineAnimMs.coerceIn(140, 320)
+  } else {
+    SyncedLyricsManager.computeEstimatedPlainAnimDurationMs(
+      lines = effectiveLines,
+      activeIndex = estimatedPlainIndex,
+      durationMs = liveTrack?.durationMs ?: 0L
+    )
+  }
 
   val listState = rememberLazyListState()
   val coroutineScope = rememberCoroutineScope()
@@ -132,12 +189,12 @@ fun InteractiveLyricsPanel(
   val isUserDragging by listState.interactionSource.collectIsDraggedAsState()
   var userScrollCooldown by remember { mutableStateOf(false) }
 
-  val isActiveLineOutOfView by remember(effectiveIndex, effectiveSynced, effectiveLines.size) {
+  val isActiveLineOutOfView by remember(displayIndex, hasAnimatedTiming, effectiveLines.size) {
     derivedStateOf {
-      if (!effectiveSynced || effectiveIndex < 0 || effectiveLines.isEmpty()) return@derivedStateOf false
+      if (!hasAnimatedTiming || displayIndex < 0 || effectiveLines.isEmpty()) return@derivedStateOf false
       val visible = listState.layoutInfo.visibleItemsInfo
       if (visible.isEmpty()) return@derivedStateOf false
-      visible.none { it.index == effectiveIndex }
+      visible.none { it.index == displayIndex }
     }
   }
 
@@ -150,12 +207,12 @@ fun InteractiveLyricsPanel(
     }
   }
 
-  LaunchedEffect(effectiveIndex, effectiveLines.size, effectiveSynced, userScrollCooldown) {
-    if (!effectiveSynced || effectiveLines.isEmpty() || userScrollCooldown || effectiveIndex < 0) return@LaunchedEffect
+  LaunchedEffect(displayIndex, effectiveLines.size, hasAnimatedTiming, userScrollCooldown) {
+    if (!hasAnimatedTiming || effectiveLines.isEmpty() || userScrollCooldown || displayIndex < 0) return@LaunchedEffect
     val viewportH = listState.layoutInfo.viewportSize.height
     val centerOffset = if (viewportH > 0) -(viewportH * 0.28f).toInt() else 0
     listState.animateScrollToItem(
-      index = effectiveIndex.coerceIn(0, effectiveLines.lastIndex),
+      index = displayIndex.coerceIn(0, effectiveLines.lastIndex),
       scrollOffset = centerOffset
     )
   }
@@ -168,12 +225,20 @@ fun InteractiveLyricsPanel(
   }
 
   val statusBadgeText = when (val state = uiState) {
-    is LyricsUiState.OfflineCached -> if (state.isSynced) "محفوظة • متزامنة" else "محفوظة محلياً"
+    is LyricsUiState.OfflineCached -> when {
+      state.isSynced -> "محفوظة • متزامنة"
+      isEstimatedActive -> "محفوظة • تقديرية"
+      else -> "محفوظة محلياً"
+    }
     is LyricsUiState.SyncedFound -> "متزامنة"
-    is LyricsUiState.PlainOnly -> "غير متزامنة"
+    is LyricsUiState.PlainOnly -> if (isEstimatedActive) "مزامنة تقديرية" else "غير متزامنة"
     is LyricsUiState.NotFound -> "غير متاحة"
     is LyricsUiState.Loading -> "جاري الجلب"
-    LyricsUiState.Idle -> if (effectiveSynced) "متزامنة" else null
+    LyricsUiState.Idle -> when {
+      effectiveSynced -> "متزامنة"
+      isEstimatedActive -> "مزامنة تقديرية"
+      else -> null
+    }
   }
 
   Column(
@@ -389,11 +454,11 @@ fun InteractiveLyricsPanel(
                 items = effectiveLines,
                 key = { index, line -> "${index}_${line.timeMs}" }
               ) { index, line ->
-                val isCurrent = effectiveSynced && index == effectiveIndex
-                val isPast = effectiveSynced && effectiveIndex >= 0 && index < effectiveIndex
+                val isCurrent = hasAnimatedTiming && index == displayIndex
+                val isPast = hasAnimatedTiming && displayIndex >= 0 && index < displayIndex
                 val rowScale by animateFloatAsState(
                   targetValue = when {
-                    !effectiveSynced -> 1f
+                    !hasAnimatedTiming -> 1f
                     isCurrent -> 1.045f
                     isPast -> 0.96f
                     else -> 0.985f
@@ -403,7 +468,7 @@ fun InteractiveLyricsPanel(
                 )
                 val rowAlpha by animateFloatAsState(
                   targetValue = when {
-                    !effectiveSynced -> 0.90f
+                    !hasAnimatedTiming -> 0.90f
                     isCurrent -> 1f
                     isPast -> 0.36f
                     else -> 0.78f
@@ -478,7 +543,7 @@ fun InteractiveLyricsPanel(
                         transformOrigin = rowScaleOrigin
                       }
                   )
-                  if (isCurrent && line.timeMs >= 0L) {
+                  if (effectiveSynced && isCurrent && line.timeMs >= 0L) {
                     Text(
                       text = formatLyricTimestamp(line.timeMs),
                       color = activeHighlight.copy(alpha = 0.90f),
@@ -492,7 +557,7 @@ fun InteractiveLyricsPanel(
             }
 
             androidx.compose.animation.AnimatedVisibility(
-              visible = effectiveSynced && (userScrollCooldown || isActiveLineOutOfView) && effectiveIndex >= 0,
+              visible = hasAnimatedTiming && (userScrollCooldown || isActiveLineOutOfView) && displayIndex >= 0,
               enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.9f),
               exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.9f),
               modifier = Modifier
@@ -513,7 +578,7 @@ fun InteractiveLyricsPanel(
                       val viewportH = listState.layoutInfo.viewportSize.height
                       val centerOffset = if (viewportH > 0) -(viewportH * 0.28f).toInt() else 0
                       listState.animateScrollToItem(
-                        index = effectiveIndex.coerceIn(0, effectiveLines.lastIndex),
+                        index = displayIndex.coerceIn(0, effectiveLines.lastIndex),
                         scrollOffset = centerOffset
                       )
                     }

@@ -700,4 +700,255 @@ class SyncedLyricsTest {
     composeTestRule.waitForIdle()
     assertEquals(0, SyncedLyricsManager.offsetMs.value)
   }
+
+  @Test
+  fun cleanArtistForSearch_preservesArabicArtistsContainingWaw() {
+    assertEquals("عمرو دياب", LyricsRepository.cleanArtistForSearch("عمرو دياب"))
+    assertEquals("فيروز", LyricsRepository.cleanArtistForSearch("فيروز"))
+    assertEquals("أم كلثوم", LyricsRepository.cleanArtistForSearch("أم كلثوم"))
+    assertEquals("جورج وسوف", LyricsRepository.cleanArtistForSearch("جورج وسوف"))
+    assertEquals("وائل كفوري", LyricsRepository.cleanArtistForSearch("وائل كفوري"))
+    assertEquals("نوال الزغبي", LyricsRepository.cleanArtistForSearch("نوال الزغبي"))
+    assertEquals("مروان بابلو", LyricsRepository.cleanArtistForSearch("مروان بابلو"))
+    assertEquals("تامر عاشور", LyricsRepository.cleanArtistForSearch("تامر عاشور"))
+    assertEquals("عمرو دياب", LyricsRepository.cleanArtistForSearch("عمرو دياب و تامر حسني"))
+    assertEquals("Lil Nas X", LyricsRepository.cleanArtistForSearch("Lil Nas X"))
+  }
+
+  @Test
+  fun englishTitledArabicSong_prefersArabicOverUnlabeledEnglishAndArabizi() {
+    val unlabeledEnglish = LrclibTrackResponse(
+      id = 1L,
+      trackName = "Tamally Maak",
+      artistName = "Amr Diab",
+      duration = 268.0,
+      syncedLyrics = """
+        [00:01.00]I am always with you baby tonight
+        [00:05.00]And even if you are far away from me
+        [00:09.00]You will always be inside my heart
+        [00:13.00]I never want to leave you down here
+      """.trimIndent()
+    )
+    val romanizedArabizi = LrclibTrackResponse(
+      id = 2L,
+      trackName = "Tamally Maak",
+      artistName = "Amr Diab",
+      duration = 268.0,
+      syncedLyrics = """
+        [00:01.00]Tamally maak w law hatta baeed anny
+        [00:05.00]Fe albi hawak tamally ya habibi
+        [00:09.00]Tamally maak ana omri keda wayak
+        [00:13.00]Ya habibi rouhi w hayati maak
+      """.trimIndent()
+    )
+    val arabicOriginal = LrclibTrackResponse(
+      id = 3L,
+      trackName = "Tamally Maak",
+      artistName = "Amr Diab",
+      duration = 268.0,
+      syncedLyrics = """
+        [00:01.00]تملي معاك ولو حتى بعيد عني
+        [00:05.00]في قلبي هواك تملي يا حبيبي
+        [00:09.00]تملي معاك يا أغلى من حياتي
+        [00:13.00]ولو بتغيب ما بتغيبش عن بالي
+      """.trimIndent()
+    )
+
+    val picked = LyricsRepository.pickBestScoredResult(
+      candidates = listOf(unlabeledEnglish, romanizedArabizi, arabicOriginal),
+      targetTitle = "Tamally Maak",
+      targetArtist = "Amr Diab",
+      targetDurationSec = 268L,
+      rawInputTitle = "Tamally Maak",
+      rawInputArtist = "Amr Diab"
+    )
+    assertTrue("Expected Arabic synced candidate to win", picked != null)
+    assertEquals("ar", picked!!.first.languageCode)
+    assertTrue(picked.first.isSynced)
+    assertTrue(picked.first.lines.first().text.contains("تملي معاك"))
+
+    // Arabic plain lyrics must also beat an unlabeled English synced entry for a likely-Arabic song
+    val arabicPlain = LrclibTrackResponse(
+      id = 4L,
+      trackName = "Tamally Maak",
+      artistName = "Amr Diab",
+      duration = 268.0,
+      plainLyrics = "تملي معاك ولو حتى بعيد عني\nفي قلبي هواك تملي يا حبيبي\nولو بتغيب عني"
+    )
+    val pickedPlainOverEng = LyricsRepository.pickBestScoredResult(
+      candidates = listOf(unlabeledEnglish, arabicPlain),
+      targetTitle = "Tamally Maak",
+      targetArtist = "Amr Diab",
+      targetDurationSec = 268L,
+      rawInputTitle = "Tamally Maak",
+      rawInputArtist = "Amr Diab"
+    )
+    assertTrue(pickedPlainOverEng != null)
+    assertEquals("ar", pickedPlainOverEng!!.first.languageCode)
+  }
+
+  @Test
+  fun neutralEnglishSong_keepsEnglishConsensusOverStrayArabicTranslation() {
+    val eng1 = LrclibTrackResponse(
+      id = 10L,
+      trackName = "Blinding Lights",
+      artistName = "The Weeknd",
+      albumName = "After Hours",
+      duration = 200.0,
+      syncedLyrics = "[00:01.00]Yeah I've been tryna call\n[00:04.00]I've been on my own for long enough\n[00:08.00]Maybe you can show me how to love"
+    )
+    val eng2 = eng1.copy(id = 11L, duration = 201.0)
+    val strayArabic = LrclibTrackResponse(
+      id = 12L,
+      trackName = "Blinding Lights",
+      artistName = "The Weeknd",
+      albumName = "After Hours",
+      duration = 200.0,
+      syncedLyrics = "[00:01.00]نعم لقد كنت أحاول الاتصال\n[00:04.00]لقد بقيت وحدي لفترة طويلة"
+    )
+
+    val picked = LyricsRepository.pickBestScoredResult(
+      candidates = listOf(strayArabic, eng1, eng2),
+      targetTitle = "Blinding Lights",
+      targetArtist = "The Weeknd",
+      targetDurationSec = 200L,
+      rawInputTitle = "Blinding Lights",
+      rawInputArtist = "The Weeknd",
+      targetAlbum = "After Hours",
+      rawInputAlbum = "After Hours"
+    )
+    assertTrue(picked != null)
+    assertEquals("en", picked!!.first.languageCode)
+  }
+
+  @Test
+  fun matching_rejectsArtistTitleDurationCollisions_andMatchesCrossScriptAndAlbum() {
+    // Substring & first-name collisions must be rejected
+    val wrongArtistSameFirst = LrclibTrackResponse(
+      trackName = "Habibi",
+      artistName = "Ahmed Saad",
+      duration = 200.0,
+      syncedLyrics = "[00:01.00]يا حبيبي"
+    )
+    assertTrue(
+      LyricsRepository.scoreCandidate(wrongArtistSameFirst, "Habibi", "Ahmed", 200L, requireSynced = true) < 0.0
+    )
+
+    val wrongArtistSubstring = LrclibTrackResponse(
+      trackName = "Love Story",
+      artistName = "Alice",
+      duration = 200.0,
+      syncedLyrics = "[00:01.00]love tonight baby"
+    )
+    assertTrue(
+      LyricsRepository.scoreCandidate(wrongArtistSubstring, "Love", "Ali", 200L, requireSynced = true) < 0.0
+    )
+
+    // Same artist & title with very different duration must be rejected
+    val wrongDuration = LrclibTrackResponse(
+      trackName = "Night",
+      artistName = "Sam",
+      duration = 240.0,
+      syncedLyrics = "[00:01.00]different track"
+    )
+    assertTrue(
+      LyricsRepository.scoreCandidate(wrongDuration, "Night", "Sam", 200L, requireSynced = true) < 0.0
+    )
+
+    // Matching album wins when artist, title, and duration are identical
+    val wrongAlbum = LrclibTrackResponse(
+      id = 21L,
+      trackName = "Memories",
+      artistName = "Alex",
+      albumName = "Compilation B",
+      duration = 200.0,
+      syncedLyrics = "[00:01.00]wrong song lyrics for you baby"
+    )
+    val rightAlbum = LrclibTrackResponse(
+      id = 22L,
+      trackName = "Memories",
+      artistName = "Alex",
+      albumName = "Midnight EP",
+      duration = 200.0,
+      syncedLyrics = "[00:01.00]right song lyrics for you baby"
+    )
+    val picked = LyricsRepository.pickBestScoredResult(
+      candidates = listOf(wrongAlbum, rightAlbum),
+      targetTitle = "Memories",
+      targetArtist = "Alex",
+      targetDurationSec = 200L,
+      rawInputTitle = "Memories",
+      rawInputArtist = "Alex",
+      targetAlbum = "Midnight EP",
+      rawInputAlbum = "Midnight EP"
+    )
+    assertTrue(picked != null)
+    assertTrue(picked!!.first.lines.first().text.contains("right song"))
+
+    // Cross-script Arabic artist & title match legitimate Latin LRCLIB entry
+    val crossScriptMatch = LrclibTrackResponse(
+      trackName = "Habibi",
+      artistName = "Amr Diab",
+      duration = 212.0,
+      syncedLyrics = "[00:01.00]يا حبيبي انت قلبي وعمري"
+    )
+    assertTrue(
+      LyricsRepository.scoreCandidate(crossScriptMatch, "حبيبي", "عمرو دياب", 212L, requireSynced = true) > 0.90
+    )
+
+    // Cache keys must not collide across different durations or albums
+    val keyA = LyricsRepository.buildDiskCacheKey("Alex", "Memories", 180_000L, "Album One")
+    val keyB = LyricsRepository.buildDiskCacheKey("Alex", "Memories", 240_000L, "Album Two")
+    assertFalse(keyA == keyB)
+  }
+
+  @Test
+  fun languageAndLrcParsing_handlesBilingualIntrosExtendedFormatsAndEmbeddedLrc() {
+    // Bilingual song with English intro lines must still be detected as Arabic
+    val bilingual = listOf(
+      "Yeah yeah", "Listen to me baby", "Come on let's go", "Oh tonight", "One two three",
+      "يا حبيبي انت عمري وقلبي", "تعالى معايا نشوف الدنيا", "انت اللي شاغل بالي", "مافيش غيرك في قلبي"
+    )
+    assertEquals("ar", LyricsRepository.detectLanguageFromLines(bilingual))
+
+    // Extended LRC formats: BOM, RTL mark, spaces inside brackets, comma decimal, hh:mm:ss, inline word timestamps
+    val extendedLrc = "\uFEFF[ 00:02,50 ]<00:02.50>كلمة <00:03.10>أولى\n\u200F[01:02:03.40]سطر طويل"
+    val parsed = LyricsRepository.parseLrc(extendedLrc)
+    assertEquals(2, parsed.size)
+    assertEquals(LyricLine(2_500L, "كلمة أولى"), parsed[0])
+    assertEquals(LyricLine(3_723_400L, "سطر طويل"), parsed[1])
+
+    // Embedded LRC inside plainLyrics should be promoted to synced lyrics
+    val embeddedCandidate = LrclibTrackResponse(
+      trackName = "Test",
+      artistName = "Artist",
+      duration = 120.0,
+      syncedLyrics = null,
+      plainLyrics = "[00:02.00]First synced line\n[00:06.00]Second synced line"
+    )
+    val promoted = LyricsRepository.pickBestScoredResult(
+      candidates = listOf(embeddedCandidate),
+      targetTitle = "Test",
+      targetArtist = "Artist",
+      targetDurationSec = 120L,
+      rawInputTitle = "Test",
+      rawInputArtist = "Artist"
+    )
+    assertTrue(promoted != null)
+    assertTrue(promoted!!.first.isSynced)
+    assertEquals(2, promoted.first.lines.size)
+
+    // Estimated plain-lyric progress mapping drives smooth animation when no LRC exists
+    val plain = listOf(
+      LyricLine(-1L, "Short line"),
+      LyricLine(-2L, "Middle lyric line with slightly more words"),
+      LyricLine(-3L, "Final lyric line")
+    )
+    assertEquals(-1, SyncedLyricsManager.estimatePlainLineIndex(emptyList(), 5_000L, 100_000L))
+    assertEquals(-1, SyncedLyricsManager.estimatePlainLineIndex(plain, 5_000L, 0L))
+    assertEquals(0, SyncedLyricsManager.estimatePlainLineIndex(plain, 1_000L, 100_000L))
+    assertEquals(1, SyncedLyricsManager.estimatePlainLineIndex(plain, 50_000L, 100_000L))
+    assertEquals(2, SyncedLyricsManager.estimatePlainLineIndex(plain, 95_000L, 100_000L))
+    assertTrue(SyncedLyricsManager.computeEstimatedPlainAnimDurationMs(plain, 1, 100_000L) in 140..320)
+  }
 }

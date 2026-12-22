@@ -134,6 +134,40 @@ object SyncedLyricsManager {
     return (deltaMs / 4).coerceIn(MIN_LINE_ANIM_MS, MAX_LINE_ANIM_MS)
   }
 
+  /**
+   * Estimates the active line index for unsynced/plain lyrics using playback progress
+   * weighted by line text length so UI panels can animate smoothly when no LRC exists.
+   */
+  fun estimatePlainLineIndex(lines: List<LyricLine>, positionMs: Long, durationMs: Long): Int {
+    if (lines.isEmpty() || durationMs <= 0L || positionMs < 0L) return -1
+    if (lines.size == 1) return 0
+    val introMs = if (durationMs >= 25_000L) (durationMs * 0.04f).toLong().coerceIn(0L, 6_000L) else 0L
+    val outroMs = if (durationMs >= 25_000L) (durationMs * 0.04f).toLong().coerceIn(0L, 8_000L) else 0L
+    val usableMs = (durationMs - introMs - outroMs).coerceAtLeast(1_000L)
+    if (positionMs <= introMs) return 0
+
+    val weights = DoubleArray(lines.size) { idx ->
+      lines[idx].text.trim().length.coerceIn(10, 60).toDouble()
+    }
+    val totalWeight = weights.sum().coerceAtLeast(1.0)
+    val progress = ((positionMs - introMs).toDouble() / usableMs.toDouble()).coerceIn(0.0, 0.9999)
+    val targetWeight = progress * totalWeight
+    var acc = 0.0
+    for (i in weights.indices) {
+      acc += weights[i]
+      if (targetWeight <= acc) return i
+    }
+    return lines.lastIndex
+  }
+
+  fun computeEstimatedPlainAnimDurationMs(lines: List<LyricLine>, activeIndex: Int, durationMs: Long): Int {
+    if (activeIndex !in lines.indices || durationMs <= 0L) return 260
+    val totalWeight = lines.sumOf { it.text.trim().length.coerceIn(10, 60) }.coerceAtLeast(1)
+    val lineWeight = lines[activeIndex].text.trim().length.coerceIn(10, 60)
+    val lineSpanMs = (durationMs.toDouble() * (lineWeight.toDouble() / totalWeight.toDouble())).toInt()
+    return (lineSpanMs / 4).coerceIn(MIN_LINE_ANIM_MS, MAX_LINE_ANIM_MS)
+  }
+
   fun setAutoHidden(reason: String, hidden: Boolean) {
     synchronized(stateLock) {
       val changed = if (hidden) autoHiddenReasons.add(reason) else autoHiddenReasons.remove(reason)
@@ -188,7 +222,7 @@ object SyncedLyricsManager {
   fun retryFetch() {
     synchronized(stateLock) {
       val track = currentTrack ?: return
-      LyricsRepository.removeFromCache(track.artist, track.title, track.durationMs)
+      LyricsRepository.removeFromCache(track.artist, track.title, track.durationMs, track.album)
       hasFetchedForCurrentKey = false
       lastLoadedTrackKey = null
       lastLoadedResult = LyricsResult.EMPTY
@@ -247,7 +281,7 @@ object SyncedLyricsManager {
         currentTrackKey = newKey
         hasFetchedForCurrentKey = false
 
-        val cached = LyricsRepository.getCachedResult(track.artist, track.title, track.durationMs)
+        val cached = LyricsRepository.getCachedResult(track.artist, track.title, track.durationMs, track.album)
           ?: if (lastLoadedTrackKey == newKey && lastLoadedResult.isNotEmpty) lastLoadedResult else null
 
         if (cached != null) {
@@ -264,7 +298,7 @@ object SyncedLyricsManager {
         }
       } else {
         if (_lyricsLines.value.isEmpty()) {
-          val cached = LyricsRepository.getCachedResult(track.artist, track.title, track.durationMs)
+          val cached = LyricsRepository.getCachedResult(track.artist, track.title, track.durationMs, track.album)
             ?: if (lastLoadedTrackKey == newKey && lastLoadedResult.isNotEmpty) lastLoadedResult else null
           if (cached != null && cached.isNotEmpty) {
             applyResultLocked(newKey, cached)
@@ -323,7 +357,7 @@ object SyncedLyricsManager {
     if (!bypassCache && (hasFetchedForCurrentKey || fetchJob?.isActive == true)) return
 
     if (!bypassCache) {
-      val cached = LyricsRepository.getCachedResult(track.artist, track.title, track.durationMs)
+      val cached = LyricsRepository.getCachedResult(track.artist, track.title, track.durationMs, track.album)
       if (cached != null) {
         applyResultLocked(expectedKey, cached)
         updateCurrentLineLocked()
@@ -338,10 +372,11 @@ object SyncedLyricsManager {
     _uiState.value = LyricsUiState.Loading(expectedKey)
     val artist = track.artist
     val title = track.title
+    val album = track.album
     val durationMs = track.durationMs
     fetchJob = scope.launch {
       try {
-        val result = LyricsRepository.fetchLyricsResult(artist, title, durationMs, bypassCache = bypassCache)
+        val result = LyricsRepository.fetchLyricsResult(artist, title, durationMs, bypassCache = bypassCache, album = album)
         synchronized(stateLock) {
           if (requestId != activeRequestId || currentTrackKey != expectedKey) {
             Log.d(TAG, "Discarded stale lyrics result for key=$expectedKey reqId=$requestId")
