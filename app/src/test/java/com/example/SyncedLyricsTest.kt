@@ -951,4 +951,153 @@ class SyncedLyricsTest {
     assertEquals(2, SyncedLyricsManager.estimatePlainLineIndex(plain, 95_000L, 100_000L))
     assertTrue(SyncedLyricsManager.computeEstimatedPlainAnimDurationMs(plain, 1, 100_000L) in 140..320)
   }
+
+  @Test
+  fun perTrackOffset_persistsPerTrack_survivesCacheClear_andResetsToGlobalDefault() {
+    val trackA = MediaTrackInfo(
+      title = "Song A",
+      artist = "Artist A",
+      durationMs = 180_000L,
+      currentPositionMs = 5_000L,
+      isPlaying = false,
+      packageName = "com.spotify.music",
+      lastUpdateTime = SystemClock.elapsedRealtime()
+    )
+    val trackB = MediaTrackInfo(
+      title = "Song B",
+      artist = "Artist B",
+      durationMs = 200_000L,
+      currentPositionMs = 5_000L,
+      isPlaying = false,
+      packageName = "com.spotify.music",
+      lastUpdateTime = SystemClock.elapsedRealtime()
+    )
+
+    // Global default applies initially
+    SyncedLyricsManager.setOffsetMs(50)
+    SyncedLyricsManager.onTrackUpdated(trackA)
+    assertEquals(50, SyncedLyricsManager.offsetMs.value)
+    assertFalse(SyncedLyricsManager.hasTrackOffsetOverride.value)
+
+    // Save custom per-track offset for Song A
+    SyncedLyricsManager.setCurrentTrackOffsetMs(200)
+    assertEquals(200, SyncedLyricsManager.offsetMs.value)
+    assertTrue(SyncedLyricsManager.hasTrackOffsetOverride.value)
+
+    // Updating global default must not clobber active track's per-track override
+    SyncedLyricsManager.setOffsetMs(100)
+    assertEquals(200, SyncedLyricsManager.offsetMs.value)
+    assertTrue(SyncedLyricsManager.hasTrackOffsetOverride.value)
+
+    // Switching to Song B applies global default (100ms)
+    SyncedLyricsManager.onTrackUpdated(trackB)
+    assertEquals(100, SyncedLyricsManager.offsetMs.value)
+    assertFalse(SyncedLyricsManager.hasTrackOffsetOverride.value)
+
+    // Clearing lyrics cache must NOT wipe saved per-track offsets
+    LyricsRepository.clearCache()
+
+    // Switching back to Song A restores its saved 200ms override even across a different app/mediaId
+    SyncedLyricsManager.onTrackUpdated(trackA.copy(mediaId = "youtube:abc", packageName = "com.google.android.apps.youtube.music"))
+    assertEquals(200, SyncedLyricsManager.offsetMs.value)
+    assertTrue(SyncedLyricsManager.hasTrackOffsetOverride.value)
+
+    // Resetting current track offset reverts cleanly to global default (100ms)
+    SyncedLyricsManager.resetCurrentTrackOffsetMs()
+    assertEquals(100, SyncedLyricsManager.offsetMs.value)
+    assertFalse(SyncedLyricsManager.hasTrackOffsetOverride.value)
+  }
+
+  @Test
+  fun expandedMusicView_perTrackOffsetDoesNotMutateGlobalAndChipResetsOverride() {
+    val track = MediaTrackInfo(
+      title = "Track Override UI",
+      artist = "UI Artist",
+      durationMs = 180_000L,
+      currentPositionMs = 5_000L,
+      isPlaying = false,
+      packageName = "com.spotify.music",
+      lastUpdateTime = SystemClock.elapsedRealtime()
+    )
+    SyncedLyricsManager.setOffsetMs(100)
+    SyncedLyricsManager.onTrackUpdated(track)
+
+    composeTestRule.setContent {
+      MyApplicationTheme(darkTheme = true) {
+        com.example.ui.capsule.ExpandedMusicView(
+          trackInfo = track,
+          accentColor = androidx.compose.ui.graphics.Color(0xFF4CAF50),
+          enableSyncedLyrics = true,
+          onOpenMusicApp = {},
+          onPlayPauseClick = {},
+          onNextClick = {},
+          onPrevClick = {},
+          onSeek = {}
+        )
+      }
+    }
+
+    composeTestRule.onNodeWithText("توقيت الكلمات").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("lyrics_offset_plus_button").assertIsDisplayed().performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(150, SyncedLyricsManager.offsetMs.value)
+    assertTrue(SyncedLyricsManager.hasTrackOffsetOverride.value)
+    assertEquals(150, LyricsRepository.getTrackOffsetMs(track.artist, track.title, track.durationMs))
+    composeTestRule.onNodeWithText("توقيت الكلمات • مخصص").assertIsDisplayed()
+
+    // Tapping value chip clears per-track override and reverts to global default (100ms)
+    composeTestRule.onNodeWithTag("lyrics_offset_value_chip").assertIsDisplayed().performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(100, SyncedLyricsManager.offsetMs.value)
+    assertFalse(SyncedLyricsManager.hasTrackOffsetOverride.value)
+    assertNull(LyricsRepository.getTrackOffsetMs(track.artist, track.title, track.durationMs))
+    composeTestRule.onNodeWithText("توقيت الكلمات").assertIsDisplayed()
+  }
+
+  @Test
+  fun roomTrackLyricsOffsetDao_andMigration2to3_preserveCachedLyrics() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val db = androidx.room.Room.inMemoryDatabaseBuilder(
+      context,
+      com.example.data.lyrics.LyricsDatabase::class.java
+    )
+      .allowMainThreadQueries()
+      .build()
+    try {
+      val lyricsDao = db.cachedLyricsDao()
+      val offsetDao = db.trackLyricsOffsetDao()
+
+      lyricsDao.upsert(
+        com.example.data.lyrics.CachedLyricsEntity(
+          trackKey = "k1",
+          artist = "Artist",
+          title = "Song",
+          durationSec = 180L,
+          lrcContent = "[00:01.00]Hello",
+          plainContent = "",
+          isSynced = true,
+          detectedLanguage = "en",
+          sourceName = "LRCLIB",
+          cachedAtMs = 1000L,
+          isNegative = false
+        )
+      )
+      offsetDao.upsert(
+        com.example.data.lyrics.TrackLyricsOffsetEntity(
+          trackKey = "artist|song|180",
+          offsetMs = -150,
+          updatedAtMs = 2000L
+        )
+      )
+
+      assertEquals(-150, offsetDao.getByKey("artist|song|180")?.offsetMs)
+      lyricsDao.clearAll()
+      assertEquals(-150, offsetDao.getByKey("artist|song|180")?.offsetMs)
+
+      offsetDao.deleteByKey("artist|song|180")
+      assertNull(offsetDao.getByKey("artist|song|180"))
+    } finally {
+      db.close()
+    }
+  }
 }

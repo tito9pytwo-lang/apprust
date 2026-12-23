@@ -57,6 +57,9 @@ object SyncedLyricsManager {
   private val _offsetMs = MutableStateFlow(0)
   val offsetMs: StateFlow<Int> = _offsetMs.asStateFlow()
 
+  private val _hasTrackOffsetOverride = MutableStateFlow(false)
+  val hasTrackOffsetOverride: StateFlow<Boolean> = _hasTrackOffsetOverride.asStateFlow()
+
   private val _nextLineAnimDurationMs = MutableStateFlow(260)
   val nextLineAnimDurationMs: StateFlow<Int> = _nextLineAnimDurationMs.asStateFlow()
 
@@ -68,14 +71,18 @@ object SyncedLyricsManager {
 
   private val activeConsumers = mutableSetOf<String>()
   private val autoHiddenReasons = mutableSetOf<String>()
+  private val offsetRequestCounter = AtomicLong(0L)
   private var isFeatureEnabled: Boolean = true
+  private var globalOffsetMs: Int = 0
   private var currentTrack: MediaTrackInfo? = null
   private var currentTrackKey: String? = null
   private var lastLoadedTrackKey: String? = null
   private var lastLoadedResult: LyricsResult = LyricsResult.EMPTY
   private var hasFetchedForCurrentKey: Boolean = false
   private var activeRequestId: Long = 0L
+  private var activeOffsetRequestId: Long = 0L
   private var fetchJob: Job? = null
+  private var offsetLoadJob: Job? = null
   private var syncJob: Job? = null
 
   internal val isSyncLoopRunning: Boolean
@@ -88,12 +95,62 @@ object SyncedLyricsManager {
     LyricsRepository.initialize(context.applicationContext)
   }
 
+  /**
+   * Updates the global fallback offset (used when the active track has no saved per-track override).
+   */
   fun setOffsetMs(offsetMs: Int) {
     val clamped = offsetMs.coerceIn(MIN_OFFSET_MS, MAX_OFFSET_MS)
     synchronized(stateLock) {
+      globalOffsetMs = clamped
+      if (_hasTrackOffsetOverride.value) return
       if (_offsetMs.value == clamped) return
       _offsetMs.value = clamped
       updateCurrentLineLocked()
+    }
+  }
+
+  /**
+   * Sets and persists a per-track sync offset override for the currently playing track.
+   */
+  fun setCurrentTrackOffsetMs(offsetMs: Int) {
+    val clamped = offsetMs.coerceIn(MIN_OFFSET_MS, MAX_OFFSET_MS)
+    synchronized(stateLock) {
+      cancelOffsetLoadLocked()
+      val track = currentTrack
+      if (track != null) {
+        LyricsRepository.saveTrackOffsetMs(track.artist, track.title, track.durationMs, clamped)
+        _hasTrackOffsetOverride.value = true
+      } else {
+        globalOffsetMs = clamped
+        _hasTrackOffsetOverride.value = false
+      }
+      if (_offsetMs.value != clamped) {
+        _offsetMs.value = clamped
+        updateCurrentLineLocked()
+      }
+    }
+  }
+
+  /**
+   * Clears any saved per-track offset for the currently playing track and reverts to the global default.
+   */
+  fun resetCurrentTrackOffsetMs() {
+    synchronized(stateLock) {
+      cancelOffsetLoadLocked()
+      val track = currentTrack
+      val target = if (track != null) {
+        LyricsRepository.clearTrackOffsetMs(track.artist, track.title, track.durationMs)
+        _hasTrackOffsetOverride.value = false
+        globalOffsetMs
+      } else {
+        globalOffsetMs = 0
+        _hasTrackOffsetOverride.value = false
+        0
+      }
+      if (_offsetMs.value != target) {
+        _offsetMs.value = target
+        updateCurrentLineLocked()
+      }
     }
   }
 
@@ -235,10 +292,13 @@ object SyncedLyricsManager {
       if (track == null) {
         stopSyncLoopLocked()
         cancelFetchLocked()
+        cancelOffsetLoadLocked()
         _isLoading.value = false
         currentTrack = null
         currentTrackKey = null
         hasFetchedForCurrentKey = false
+        _hasTrackOffsetOverride.value = false
+        _offsetMs.value = globalOffsetMs
         _lyricsLines.value = emptyList()
         _hasSyncedLyrics.value = false
         _isSynced.value = false
@@ -277,9 +337,11 @@ object SyncedLyricsManager {
       if (trackChanged) {
         stopSyncLoopLocked()
         cancelFetchLocked()
+        cancelOffsetLoadLocked()
         _isLoading.value = false
         currentTrackKey = newKey
         hasFetchedForCurrentKey = false
+        resolveTrackOffsetLocked(newKey, track)
 
         val cached = LyricsRepository.getCachedResult(track.artist, track.title, track.durationMs, track.album)
           ?: if (lastLoadedTrackKey == newKey && lastLoadedResult.isNotEmpty) lastLoadedResult else null
@@ -348,6 +410,43 @@ object SyncedLyricsManager {
     activeRequestId = requestCounter.incrementAndGet()
     fetchJob?.cancel()
     fetchJob = null
+  }
+
+  private fun cancelOffsetLoadLocked() {
+    activeOffsetRequestId = offsetRequestCounter.incrementAndGet()
+    offsetLoadJob?.cancel()
+    offsetLoadJob = null
+  }
+
+  private fun resolveTrackOffsetLocked(expectedKey: String, track: MediaTrackInfo) {
+    val cachedOffset = LyricsRepository.getTrackOffsetMs(track.artist, track.title, track.durationMs)
+    if (cachedOffset != null) {
+      _hasTrackOffsetOverride.value = true
+      _offsetMs.value = cachedOffset
+      return
+    }
+    _hasTrackOffsetOverride.value = false
+    _offsetMs.value = globalOffsetMs
+    val offsetReqId = activeOffsetRequestId
+    val artist = track.artist
+    val title = track.title
+    val durationMs = track.durationMs
+    offsetLoadJob = scope.launch {
+      val loaded = LyricsRepository.loadTrackOffsetMs(artist, title, durationMs)
+      synchronized(stateLock) {
+        if (offsetReqId != activeOffsetRequestId || currentTrackKey != expectedKey || _hasTrackOffsetOverride.value) {
+          return@synchronized
+        }
+        offsetLoadJob = null
+        if (loaded != null) {
+          _hasTrackOffsetOverride.value = true
+          if (_offsetMs.value != loaded) {
+            _offsetMs.value = loaded
+            updateCurrentLineLocked()
+          }
+        }
+      }
+    }
   }
 
   private fun ensureFetchIfEligibleLocked(bypassCache: Boolean = false) {
@@ -457,6 +556,7 @@ object SyncedLyricsManager {
     synchronized(stateLock) {
       stopSyncLoopLocked()
       cancelFetchLocked()
+      cancelOffsetLoadLocked()
       _isLoading.value = false
       dispatcher = testDispatcher
       scope = CoroutineScope(SupervisorJob() + testDispatcher)
@@ -467,18 +567,21 @@ object SyncedLyricsManager {
     synchronized(stateLock) {
       stopSyncLoopLocked()
       cancelFetchLocked()
+      cancelOffsetLoadLocked()
       dispatcher = Dispatchers.Default
       scope = CoroutineScope(SupervisorJob() + dispatcher)
       activeConsumers.clear()
       autoHiddenReasons.clear()
       _isAutoHidden.value = false
       isFeatureEnabled = true
+      globalOffsetMs = 0
       currentTrack = null
       currentTrackKey = null
       lastLoadedTrackKey = null
       lastLoadedResult = LyricsResult.EMPTY
       hasFetchedForCurrentKey = false
       _offsetMs.value = 0
+      _hasTrackOffsetOverride.value = false
       _nextLineAnimDurationMs.value = 260
       _detectedLanguage.value = "und"
       _lyricsSource.value = "LRCLIB"
@@ -491,6 +594,7 @@ object SyncedLyricsManager {
       _currentLineIndex.value = -1
     }
     LyricsRepository.clearCache()
+    LyricsRepository.clearTrackOffsetsForTesting()
     LyricsRepository.customFetcher = null
     LyricsRepository.customResultFetcher = null
     LyricsRepository.clockMsProvider = { System.currentTimeMillis() }

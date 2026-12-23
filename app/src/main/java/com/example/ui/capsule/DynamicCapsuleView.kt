@@ -4193,11 +4193,13 @@ fun ExpandedDynamicContent(
               isLyricsSheetOpen = isLyricsSheetOpen,
               onLyricsSheetOpenChange = onLyricsSheetOpenChange,
               onRetryLyrics = onRetryLyrics,
-              lyricsOffsetMs = settings.lyricsOffsetMs,
+              lyricsOffsetMs = null,
               onLyricsOffsetChange = { newOffset ->
                 val clamped = newOffset.coerceIn(SyncedLyricsManager.MIN_OFFSET_MS, SyncedLyricsManager.MAX_OFFSET_MS)
-                com.example.data.CapsuleSettingsManager.getInstance(context).updateLyricsOffsetMs(clamped)
-                SyncedLyricsManager.setOffsetMs(clamped)
+                SyncedLyricsManager.setCurrentTrackOffsetMs(clamped)
+              },
+              onLyricsOffsetReset = {
+                SyncedLyricsManager.resetCurrentTrackOffsetMs()
               },
               horizontalControlTracker = horizontalControlTracker,
               onHaptic = onHaptic,
@@ -4317,6 +4319,7 @@ fun ExpandedMusicView(
   onRetryLyrics: () -> Unit = {},
   lyricsOffsetMs: Int? = null,
   onLyricsOffsetChange: ((Int) -> Unit)? = null,
+  onLyricsOffsetReset: (() -> Unit)? = null,
   horizontalControlTracker: HorizontalControlGestureTracker? = null,
   onHaptic: () -> Unit = {},
   onCollapse: () -> Unit = {},
@@ -4900,6 +4903,7 @@ fun ExpandedMusicView(
 
           if (enableSyncedLyrics) {
             val liveOffsetMs by SyncedLyricsManager.offsetMs.collectAsState()
+            val hasTrackOffsetOverride by SyncedLyricsManager.hasTrackOffsetOverride.collectAsState()
             val effectiveOffsetMs = (lyricsOffsetMs ?: liveOffsetMs)
               .coerceIn(SyncedLyricsManager.MIN_OFFSET_MS, SyncedLyricsManager.MAX_OFFSET_MS)
             val applyOffset: (Int) -> Unit = { target ->
@@ -4907,8 +4911,7 @@ fun ExpandedMusicView(
               if (onLyricsOffsetChange != null) {
                 onLyricsOffsetChange(clamped)
               } else {
-                com.example.data.CapsuleSettingsManager.getInstance(context).updateLyricsOffsetMs(clamped)
-                SyncedLyricsManager.setOffsetMs(clamped)
+                SyncedLyricsManager.setCurrentTrackOffsetMs(clamped)
               }
             }
             val offsetLabel = if (effectiveOffsetMs > 0) "+${effectiveOffsetMs}ms" else "${effectiveOffsetMs}ms"
@@ -4924,8 +4927,8 @@ fun ExpandedMusicView(
               horizontalArrangement = Arrangement.SpaceBetween
             ) {
               Text(
-                text = "توقيت الكلمات",
-                color = TextSecondary,
+                text = if (hasTrackOffsetOverride) "توقيت الكلمات • مخصص" else "توقيت الكلمات",
+                color = if (hasTrackOffsetOverride) lerp(accentColor, Color.White, 0.45f) else TextSecondary,
                 fontSize = 9.5.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1
@@ -4959,17 +4962,25 @@ fun ExpandedMusicView(
                     .testTag("lyrics_offset_value_chip")
                     .minimumInteractiveComponentSize()
                     .clip(RoundedCornerShape(7.dp))
-                    .background(accentColor.copy(alpha = if (effectiveOffsetMs != 0) 0.22f else 0.09f))
+                    .background(accentColor.copy(alpha = if (hasTrackOffsetOverride || effectiveOffsetMs != 0) 0.22f else 0.09f))
                     .clickable {
                       onHaptic()
-                      applyOffset(0)
+                      if (hasTrackOffsetOverride) {
+                        if (onLyricsOffsetReset != null) {
+                          onLyricsOffsetReset()
+                        } else {
+                          SyncedLyricsManager.resetCurrentTrackOffsetMs()
+                        }
+                      } else {
+                        applyOffset(0)
+                      }
                     }
                     .padding(horizontal = 7.dp, vertical = 3.dp),
                   contentAlignment = Alignment.Center
                 ) {
                   Text(
                     text = offsetLabel,
-                    color = if (effectiveOffsetMs != 0) lerp(accentColor, Color.White, 0.52f) else TextPrimary,
+                    color = if (hasTrackOffsetOverride || effectiveOffsetMs != 0) lerp(accentColor, Color.White, 0.52f) else TextPrimary,
                     fontSize = 9.sp,
                     fontWeight = FontWeight.SemiBold
                   )

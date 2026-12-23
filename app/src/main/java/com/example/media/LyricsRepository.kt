@@ -5,6 +5,8 @@ import android.util.Log
 import com.example.data.lyrics.CachedLyricsDao
 import com.example.data.lyrics.CachedLyricsEntity
 import com.example.data.lyrics.LyricsDatabase
+import com.example.data.lyrics.TrackLyricsOffsetDao
+import com.example.data.lyrics.TrackLyricsOffsetEntity
 import com.squareup.moshi.Json
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
@@ -291,6 +293,12 @@ object LyricsRepository {
   @Volatile
   private var lyricsDao: CachedLyricsDao? = null
 
+  @Volatile
+  private var trackOffsetDao: TrackLyricsOffsetDao? = null
+
+  private val trackOffsets = mutableMapOf<String, Int>()
+  private val loadedOffsetMissingKeys = mutableSetOf<String>()
+
   private val sharedOkHttpClient: OkHttpClient by lazy {
     val userAgentInterceptor = Interceptor { chain ->
       val request = chain.request().newBuilder()
@@ -349,19 +357,28 @@ object LyricsRepository {
   internal var clockMsProvider: () -> Long = { System.currentTimeMillis() }
 
   fun initialize(context: Context) {
-    if (lyricsDao != null) return
+    if (lyricsDao != null && trackOffsetDao != null) return
     synchronized(cacheLock) {
-      if (lyricsDao != null) return
+      if (lyricsDao != null && trackOffsetDao != null) return
       runCatching {
-        val dao = LyricsDatabase.getInstance(context.applicationContext).cachedLyricsDao()
-        lyricsDao = dao
-        ioScope.launch {
-          runCatching {
-            val now = clockMsProvider()
-            dao.pruneExpiredNegative(now - NEGATIVE_CACHE_TTL_MS)
-            dao.pruneOlderThan(now - POSITIVE_DISK_TTL_MS)
-          }.onFailure { err ->
-            Log.w(TAG, "Failed to prune local lyrics cache", err)
+        val db = LyricsDatabase.getInstance(context.applicationContext)
+        val needPrune = lyricsDao == null
+        if (lyricsDao == null) {
+          lyricsDao = db.cachedLyricsDao()
+        }
+        if (trackOffsetDao == null) {
+          trackOffsetDao = db.trackLyricsOffsetDao()
+        }
+        if (needPrune) {
+          val dao = lyricsDao!!
+          ioScope.launch {
+            runCatching {
+              val now = clockMsProvider()
+              dao.pruneExpiredNegative(now - NEGATIVE_CACHE_TTL_MS)
+              dao.pruneOlderThan(now - POSITIVE_DISK_TTL_MS)
+            }.onFailure { err ->
+              Log.w(TAG, "Failed to prune local lyrics cache", err)
+            }
           }
         }
       }.onFailure { err ->
@@ -1190,6 +1207,99 @@ object LyricsRepository {
       ioScope.launch {
         runCatching { dao.clearAll() }
           .onFailure { err -> Log.w(TAG, "Failed to clear Room lyrics cache", err) }
+      }
+    }
+  }
+
+  /**
+   * Builds a stable cross-app key for per-track lyrics offset persistence.
+   * Excludes mediaId and lyrics cache schema version so offsets survive app switches and cache updates.
+   */
+  fun buildOffsetKey(artist: String, title: String, durationMs: Long = 0L): String {
+    val base = buildCacheKey(artist, title)
+    val durBucket = durationBucketSec(durationMs)
+    return if (durBucket > 0L) "$base|$durBucket" else base
+  }
+
+  fun getTrackOffsetMs(artist: String, title: String, durationMs: Long = 0L): Int? {
+    val key = buildOffsetKey(artist, title, durationMs)
+    return synchronized(cacheLock) { trackOffsets[key] }
+  }
+
+  suspend fun loadTrackOffsetMs(artist: String, title: String, durationMs: Long = 0L): Int? {
+    val key = buildOffsetKey(artist, title, durationMs)
+    synchronized(cacheLock) {
+      trackOffsets[key]?.let { return it }
+      if (key in loadedOffsetMissingKeys) return null
+    }
+    val dao = trackOffsetDao ?: return null
+    val entity = withContext(Dispatchers.IO) {
+      runCatching { dao.getByKey(key) }
+        .onFailure { err ->
+          if (err is CancellationException) throw err
+          Log.w(TAG, "Room track offset read failed for $key", err)
+        }
+        .getOrNull()
+    }
+    val clamped = entity?.offsetMs?.coerceIn(SyncedLyricsManager.MIN_OFFSET_MS, SyncedLyricsManager.MAX_OFFSET_MS)
+    synchronized(cacheLock) {
+      // Do not clobber a newer in-memory save or clear that happened while Room was reading
+      trackOffsets[key]?.let { return it }
+      if (key in loadedOffsetMissingKeys) return null
+      if (clamped != null) {
+        trackOffsets[key] = clamped
+      } else {
+        loadedOffsetMissingKeys.add(key)
+      }
+    }
+    return clamped
+  }
+
+  fun saveTrackOffsetMs(artist: String, title: String, durationMs: Long = 0L, offsetMs: Int) {
+    val key = buildOffsetKey(artist, title, durationMs)
+    val clamped = offsetMs.coerceIn(SyncedLyricsManager.MIN_OFFSET_MS, SyncedLyricsManager.MAX_OFFSET_MS)
+    val now = clockMsProvider()
+    synchronized(cacheLock) {
+      trackOffsets[key] = clamped
+      loadedOffsetMissingKeys.remove(key)
+    }
+    val dao = trackOffsetDao
+    if (dao != null) {
+      ioScope.launch {
+        runCatching {
+          dao.upsert(TrackLyricsOffsetEntity(trackKey = key, offsetMs = clamped, updatedAtMs = now))
+        }.onFailure { err ->
+          Log.w(TAG, "Room track offset upsert failed for $key", err)
+        }
+      }
+    }
+  }
+
+  fun clearTrackOffsetMs(artist: String, title: String, durationMs: Long = 0L) {
+    val key = buildOffsetKey(artist, title, durationMs)
+    synchronized(cacheLock) {
+      trackOffsets.remove(key)
+      loadedOffsetMissingKeys.add(key)
+    }
+    val dao = trackOffsetDao
+    if (dao != null) {
+      ioScope.launch {
+        runCatching { dao.deleteByKey(key) }
+          .onFailure { err -> Log.w(TAG, "Room track offset delete failed for $key", err) }
+      }
+    }
+  }
+
+  internal fun clearTrackOffsetsForTesting() {
+    synchronized(cacheLock) {
+      trackOffsets.clear()
+      loadedOffsetMissingKeys.clear()
+    }
+    val dao = trackOffsetDao
+    if (dao != null) {
+      ioScope.launch {
+        runCatching { dao.clearAll() }
+          .onFailure { err -> Log.w(TAG, "Failed to clear Room track offsets", err) }
       }
     }
   }
