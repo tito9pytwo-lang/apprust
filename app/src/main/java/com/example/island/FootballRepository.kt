@@ -30,11 +30,15 @@ import kotlin.coroutines.resumeWithException
 
 enum class FootballLeague(val code: String, val labelAr: String) {
   UEFA_CL("uefa.champions", "دوري الأبطال"),
+  CAF_NATIONS("caf.nations", "كأس أمم أفريقيا"),
+  CAF_CL("caf.champions", "أبطال أفريقيا"),
+  CAF_CONFED("caf.confed", "الكونفدرالية"),
   EPL("eng.1", "الإنجليزي"),
   LALIGA("esp.1", "الإسباني"),
   SAUDI("ksa.1", "دوري روشن"),
   SERIE_A("ita.1", "الإيطالي"),
   BUNDESLIGA("ger.1", "الألماني"),
+  RSA("rsa.1", "جنوب أفريقيا"),
   ALL("all", "كل البطولات");
 
   companion object {
@@ -189,7 +193,10 @@ object FootballRepository {
 
   suspend fun ensureTeamMediaLoaded() = withContext(Dispatchers.IO) {
     if (!directoryPrefetched.compareAndSet(false, true)) return@withContext
-    val leagues = listOf("ksa.1", "esp.1", "eng.1", "uefa.champions", "ita.1", "ger.1")
+    val leagues = listOf(
+      "ksa.1", "esp.1", "eng.1", "uefa.champions", "ita.1", "ger.1",
+      "caf.nations", "caf.champions", "caf.confed", "rsa.1"
+    )
     for (code in leagues) {
       runCatching {
         val req = Request.Builder()
@@ -449,6 +456,21 @@ object FootballRepository {
     FootballTeamSuggestion("الوداد الرياضي", "Wydad AC", "أفريقيا / المغرب", listOf("الوداد", "Wydad"), shortCode = "WAC", badgeColorHex = 0xFFDC2626L, countryAr = "المغرب", venueOrInfoAr = "مركب محمد الخامس • الدار البيضاء"),
     FootballTeamSuggestion("الرجاء الرياضي", "Raja CA", "أفريقيا / المغرب", listOf("الرجاء", "Raja Casablanca"), shortCode = "RCA", badgeColorHex = 0xFF16A34AL, countryAr = "المغرب", venueOrInfoAr = "الدار البيضاء • المغرب"),
     FootballTeamSuggestion("الترجي التونسي", "Esperance Tunis", "أفريقيا / تونس", listOf("الترجي", "Esperance"), shortCode = "EST", badgeColorHex = 0xFFF97316L, countryAr = "تونس", venueOrInfoAr = "ملعب رادس • تونس"),
+    FootballTeamSuggestion("الهلال السوداني", "Al Hilal Omdurman", "أفريقيا / السودان", listOf("الهلال", "سيد البلد", "الموج الأزرق", "Al-Hilal Omdurman", "Al Hilal SC", "Al-Hilal SC", "HIL"), shortCode = "HIL", badgeColorHex = 0xFF2563EBL, countryAr = "السودان", venueOrInfoAr = "الجوهرة الزرقاء • أم درمان"),
+    FootballTeamSuggestion("المريخ السوداني", "Al Merrikh", "أفريقيا / السودان", listOf("المريخ", "الزعيم", "الأحمر الوهاج", "Al-Merrikh", "Al Merreikh", "MER"), shortCode = "MER", badgeColorHex = 0xFFDC2626L, countryAr = "السودان", venueOrInfoAr = "القلعة الحمراء • أم درمان"),
+    FootballTeamSuggestion("بيراميدز", "Pyramids FC", "أفريقيا / مصر", listOf("بيراميدز المصري", "Pyramids", "PYR"), shortCode = "PYR", badgeColorHex = 0xFF3B82F6L, countryAr = "مصر", venueOrInfoAr = "ستاد الدفاع الجوي • القاهرة"),
+    FootballTeamSuggestion("نهضة بركان", "RS Berkane", "أفريقيا / المغرب", listOf("بركان", "Berkane", "RSB"), shortCode = "RSB", badgeColorHex = 0xFFF97316L, countryAr = "المغرب", venueOrInfoAr = "الملعب البلدي • بركان"),
+    FootballTeamSuggestion("شباب بلوزداد", "CR Belouizdad", "أفريقيا / الجزائر", listOf("بلوزداد", "Belouizdad", "CRB"), shortCode = "CRB", badgeColorHex = 0xFFDC2626L, countryAr = "الجزائر", venueOrInfoAr = "ملعب 5 جويلية • الجزائر"),
+    FootballTeamSuggestion("مولودية الجزائر", "MC Alger", "أفريقيا / الجزائر", listOf("المولودية", "MCA"), shortCode = "MCA", badgeColorHex = 0xFF16A34AL, countryAr = "الجزائر", venueOrInfoAr = "ملعب 5 جويلية • الجزائر"),
+    FootballTeamSuggestion("اتحاد العاصمة", "USM Alger", "أفريقيا / الجزائر", listOf("اتحاد الجزائر", "USMA"), shortCode = "USM", badgeColorHex = 0xFFEF4444L, countryAr = "الجزائر", venueOrInfoAr = "ملعب عمر حمادي • الجزائر"),
+    FootballTeamSuggestion("ماميلودي صن داونز", "Mamelodi Sundowns", "أفريقيا / جنوب أفريقيا", listOf("صن داونز", "Sundowns", "SUN"), shortCode = "SUN", badgeColorHex = 0xFFFACC15L, countryAr = "جنوب أفريقيا", venueOrInfoAr = "لوفتوس فيرسفيلد • بريتوريا"),
+    FootballTeamSuggestion("أورلاندو بايرتس", "Orlando Pirates", "أفريقيا / جنوب أفريقيا", listOf("بايرتس", "Pirates", "ORL"), shortCode = "ORL", badgeColorHex = 0xFF94A3B8L, countryAr = "جنوب أفريقيا", venueOrInfoAr = "ملعب أورلاندو • جوهانسبرغ"),
+    FootballTeamSuggestion("كايزر تشيفز", "Kaizer Chiefs", "أفريقيا / جنوب أفريقيا", listOf("تشيفز", "Chiefs", "KZC"), shortCode = "KZC", badgeColorHex = 0xFFF59E0BL, countryAr = "جنوب أفريقيا", venueOrInfoAr = "سوكر سيتي • جوهانسبرغ"),
+    FootballTeamSuggestion("بترو أتليتكو", "Petro de Luanda", "أفريقيا / أنغولا", listOf("بترو اتليتكو", "Petro Atletico", "PET"), shortCode = "PET", badgeColorHex = 0xFF2563EBL, countryAr = "أنغولا", venueOrInfoAr = "ملعب 11 نوفمبر • لواندا"),
+    FootballTeamSuggestion("تي بي مازيمبي", "TP Mazembe", "أفريقيا / الكونغو", listOf("مازيمبي", "Mazembe", "TPM"), shortCode = "TPM", badgeColorHex = 0xFF94A3B8L, countryAr = "الكونغو الديمقراطية", venueOrInfoAr = "لوبومباشي • الكونغو"),
+    FootballTeamSuggestion("سيمبا", "Simba SC", "أفريقيا / تنزانيا", listOf("سيمبا التنزاني", "Simba", "SIM"), shortCode = "SIM", badgeColorHex = 0xFFDC2626L, countryAr = "تنزانيا", venueOrInfoAr = "دار السلام • تنزانيا"),
+    FootballTeamSuggestion("يانغ أفريكانز", "Young Africans", "أفريقيا / تنزانيا", listOf("يانغ افريكانز", "Yanga", "YAN"), shortCode = "YAN", badgeColorHex = 0xFF16A34AL, countryAr = "تنزانيا", venueOrInfoAr = "دار السلام • تنزانيا"),
+    FootballTeamSuggestion("أسيك ميموزا", "ASEC Mimosas", "أفريقيا / ساحل العاج", listOf("اسيك ميموزا", "ASEC"), shortCode = "ASE", badgeColorHex = 0xFFFACC15L, countryAr = "ساحل العاج", venueOrInfoAr = "أبيدجان • ساحل العاج"),
     FootballTeamSuggestion("السد", "Al Sadd", "قطر / آسيا", listOf("السد القطري", "Al-Sadd"), shortCode = "SAD", badgeColorHex = 0xFFE2E8F0L, countryAr = "قطر", venueOrInfoAr = "ملعب جاسم بن حمد • الدوحة"),
     FootballTeamSuggestion("العين", "Al Ain", "الإمارات / آسيا", listOf("العين الإماراتي", "Al-Ain"), shortCode = "AIN", badgeColorHex = 0xFFA855F7L, countryAr = "الإمارات", venueOrInfoAr = "استاد هزاع بن زايد • العين"),
 
@@ -503,6 +525,22 @@ object FootballRepository {
     FootballTeamSuggestion("المغرب", "Morocco", "منتخبات", listOf("منتخب المغرب", "أسود الأطلس", "MAR"), shortCode = "MAR", badgeColorHex = 0xFFDC2626L, countryAr = "أفريقيا", venueOrInfoAr = "أسود الأطلس"),
     FootballTeamSuggestion("الجزائر", "Algeria", "منتخبات", listOf("منتخب الجزائر", "ALG"), shortCode = "ALG", badgeColorHex = 0xFF22C55EL, countryAr = "أفريقيا", venueOrInfoAr = "محاربو الصحراء"),
     FootballTeamSuggestion("تونس", "Tunisia", "منتخبات", listOf("منتخب تونس", "TUN"), shortCode = "TUN", badgeColorHex = 0xFFEF4444L, countryAr = "أفريقيا", venueOrInfoAr = "نسور قرطاج"),
+    FootballTeamSuggestion("السودان", "Sudan", "منتخبات", listOf("منتخب السودان", "صقور الجديان", "SUD", "SDN"), shortCode = "SUD", badgeColorHex = 0xFFDC2626L, countryAr = "أفريقيا", venueOrInfoAr = "صقور الجديان"),
+    FootballTeamSuggestion("جنوب السودان", "South Sudan", "منتخبات", listOf("منتخب جنوب السودان", "SSD"), shortCode = "SSD", badgeColorHex = 0xFF2563EBL, countryAr = "أفريقيا", venueOrInfoAr = "النجوم الساطعة"),
+    FootballTeamSuggestion("ليبيا", "Libya", "منتخبات", listOf("منتخب ليبيا", "فرسان المتوسط", "LBY", "LIB"), shortCode = "LBY", badgeColorHex = 0xFF16A34AL, countryAr = "أفريقيا", venueOrInfoAr = "فرسان المتوسط"),
+    FootballTeamSuggestion("موريتانيا", "Mauritania", "منتخبات", listOf("منتخب موريتانيا", "المرابطون", "MTN"), shortCode = "MTN", badgeColorHex = 0xFF16A34AL, countryAr = "أفريقيا", venueOrInfoAr = "المرابطون"),
+    FootballTeamSuggestion("السنغال", "Senegal", "منتخبات", listOf("منتخب السنغال", "أسود التيرانغا", "SEN"), shortCode = "SEN", badgeColorHex = 0xFF16A34AL, countryAr = "أفريقيا", venueOrInfoAr = "أسود التيرانغا"),
+    FootballTeamSuggestion("نيجيريا", "Nigeria", "منتخبات", listOf("منتخب نيجيريا", "النسور الخضر", "NGA", "NGR"), shortCode = "NGA", badgeColorHex = 0xFF16A34AL, countryAr = "أفريقيا", venueOrInfoAr = "النسور الخضر"),
+    FootballTeamSuggestion("ساحل العاج", "Ivory Coast", "منتخبات", listOf("كوت ديفوار", "الأفيال", "Cote d'Ivoire", "Côte d'Ivoire", "CIV"), shortCode = "CIV", badgeColorHex = 0xFFF97316L, countryAr = "أفريقيا", venueOrInfoAr = "أفيال ساحل العاج"),
+    FootballTeamSuggestion("الكاميرون", "Cameroon", "منتخبات", listOf("منتخب الكاميرون", "الأسود غير المروضة", "CMR"), shortCode = "CMR", badgeColorHex = 0xFF16A34AL, countryAr = "أفريقيا", venueOrInfoAr = "الأسود غير المروضة"),
+    FootballTeamSuggestion("غانا", "Ghana", "منتخبات", listOf("منتخب غانا", "النجوم السوداء", "GHA"), shortCode = "GHA", badgeColorHex = 0xFFFACC15L, countryAr = "أفريقيا", venueOrInfoAr = "النجوم السوداء"),
+    FootballTeamSuggestion("مالي", "Mali", "منتخبات", listOf("منتخب مالي", "النسور", "MLI"), shortCode = "MLI", badgeColorHex = 0xFFFACC15L, countryAr = "أفريقيا", venueOrInfoAr = "نسور مالي"),
+    FootballTeamSuggestion("جنوب أفريقيا", "South Africa", "منتخبات", listOf("بافانا بافانا", "RSA", "ZAF"), shortCode = "RSA", badgeColorHex = 0xFFFACC15L, countryAr = "أفريقيا", venueOrInfoAr = "بافانا بافانا"),
+    FootballTeamSuggestion("الكونغو الديمقراطية", "DR Congo", "منتخبات", listOf("الكونغو", "الفهود", "COD"), shortCode = "COD", badgeColorHex = 0xFF2563EBL, countryAr = "أفريقيا", venueOrInfoAr = "فهود الكونغو"),
+    FootballTeamSuggestion("أنغولا", "Angola", "منتخبات", listOf("انغولا", "الغزلان السوداء", "ANG", "AGO"), shortCode = "ANG", badgeColorHex = 0xFFDC2626L, countryAr = "أفريقيا", venueOrInfoAr = "الغزلان السوداء"),
+    FootballTeamSuggestion("بوركينا فاسو", "Burkina Faso", "منتخبات", listOf("الخيول", "BFA"), shortCode = "BFA", badgeColorHex = 0xFF16A34AL, countryAr = "أفريقيا", venueOrInfoAr = "خيول بوركينا فاسو"),
+    FootballTeamSuggestion("غينيا", "Guinea", "منتخبات", listOf("منتخب غينيا", "الأفيال الوطنية", "GUI", "GIN"), shortCode = "GUI", badgeColorHex = 0xFFDC2626L, countryAr = "أفريقيا", venueOrInfoAr = "الأفيال الوطنية"),
+    FootballTeamSuggestion("الرأس الأخضر", "Cape Verde", "منتخبات", listOf("كاب فيردي", "CPV"), shortCode = "CPV", badgeColorHex = 0xFF2563EBL, countryAr = "أفريقيا", venueOrInfoAr = "القروش الزرقاء"),
     FootballTeamSuggestion("العراق", "Iraq", "منتخبات", listOf("منتخب العراق", "IRQ"), shortCode = "IRQ", badgeColorHex = 0xFF16A34AL, countryAr = "آسيا", venueOrInfoAr = "أسود الرافدين"),
     FootballTeamSuggestion("الأردن", "Jordan", "منتخبات", listOf("منتخب الأردن", "النشامى", "JOR"), shortCode = "JOR", badgeColorHex = 0xFFDC2626L, countryAr = "آسيا", venueOrInfoAr = "النشامى"),
     FootballTeamSuggestion("البرازيل", "Brazil", "منتخبات", listOf("منتخب البرازيل", "BRA"), shortCode = "BRA", badgeColorHex = 0xFFFACC15L, countryAr = "أمريكا الجنوبية", venueOrInfoAr = "السيليساو البرازيلي"),
@@ -1087,12 +1125,16 @@ object FootballRepository {
     val combined = "$leagueSlug $leagueName $seasonSlug $uid"
 
     return when {
-      combined.contains("uefa.champions") || combined.contains("champions league") || uid.contains("~l:2~") -> "دوري الأبطال"
-      combined.contains("eng.1") || combined.contains("premier league") || uid.contains("~l:23~") -> "الإنجليزي"
+      combined.contains("uefa.champions") || combined.contains("champions league") && !combined.contains("caf") || uid.contains("~l:2~") -> "دوري الأبطال"
+      combined.contains("caf.nations") || combined.contains("africa cup") || combined.contains("afcon") -> "كأس أمم أفريقيا"
+      combined.contains("caf.champions") || (combined.contains("caf") && combined.contains("champions")) -> "أبطال أفريقيا"
+      combined.contains("caf.confed") || combined.contains("confederation cup") -> "الكونفدرالية"
+      combined.contains("eng.1") || combined.contains("premier league") && !combined.contains("south africa") || uid.contains("~l:23~") -> "الإنجليزي"
       combined.contains("esp.1") || combined.contains("laliga") || combined.contains("la liga") || uid.contains("~l:15~") -> "الإسباني"
       combined.contains("ksa.1") || combined.contains("saudi") || uid.contains("~l:234~") -> "دوري روشن"
       combined.contains("ita.1") || combined.contains("serie a") || uid.contains("~l:12~") -> "الإيطالي"
       combined.contains("ger.1") || combined.contains("bundesliga") || uid.contains("~l:10~") -> "الألماني"
+      combined.contains("rsa.1") || combined.contains("south african") || combined.contains("premiership") -> "جنوب أفريقيا"
       combined.contains("fra.1") || combined.contains("ligue 1") || uid.contains("~l:9~") -> "الفرنسي"
       else -> {
         val homeCat = resolveTeamCatalogEntry(homeName)?.leagueLabelAr
