@@ -77,6 +77,47 @@ data class FootballTeamDetailInfo(
   val liveOrTodayMatch: FootballMatchItem?
 )
 
+data class FootballStatComparison(
+  val labelAr: String,
+  val homeValue: String,
+  val awayValue: String,
+  val homeRatio: Float
+)
+
+data class FootballH2HMatch(
+  val dateLabel: String,
+  val competition: String,
+  val homeTeam: String,
+  val awayTeam: String,
+  val homeScore: Int,
+  val awayScore: Int,
+  val homeWon: Boolean,
+  val awayWon: Boolean
+)
+
+data class FootballRecentFormMatch(
+  val dateLabel: String,
+  val opponent: String,
+  val score: String,
+  val result: String, // "W", "D", "L"
+  val isHome: Boolean,
+  val leagueName: String
+)
+
+data class FootballMatchDetails(
+  val matchId: String,
+  val leagueCode: String,
+  val venueName: String = "",
+  val stats: List<FootballStatComparison> = emptyList(),
+  val h2hSummaryAr: String = "",
+  val homeWins: Int = 0,
+  val draws: Int = 0,
+  val awayWins: Int = 0,
+  val h2hMatches: List<FootballH2HMatch> = emptyList(),
+  val homeForm: List<FootballRecentFormMatch> = emptyList(),
+  val awayForm: List<FootballRecentFormMatch> = emptyList()
+)
+
 object FootballRepository {
 
   private const val TAG = "FootballRepository"
