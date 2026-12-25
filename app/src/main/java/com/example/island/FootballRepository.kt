@@ -290,6 +290,261 @@ object FootballRepository {
     }
   }
 
+  suspend fun fetchMatchDetails(
+    match: FootballMatchItem,
+    fallbackLeagueCode: String = ""
+  ): Result<FootballMatchDetails> = withContext(Dispatchers.IO) {
+    val leagueCandidates = listOf(
+      match.leagueCode,
+      FootballLeague.entries.firstOrNull { it.labelAr == match.leagueNameAr }?.code.orEmpty(),
+      fallbackLeagueCode
+    )
+      .map { it.trim() }
+      .filter { it.isNotBlank() && it != FootballLeague.ALL.code }
+      .distinct()
+      .ifEmpty { listOf("eng.1", "esp.1", "uefa.champions", "caf.champions") }
+
+    var lastError: Throwable? = null
+    for (code in leagueCandidates) {
+      try {
+        val url = "https://site.api.espn.com/apis/site/v2/sports/soccer/$code/summary?event=${match.id}"
+        val request = Request.Builder()
+          .url(url)
+          .cacheControl(CacheControl.FORCE_NETWORK)
+          .header("Cache-Control", "no-cache, no-store, must-revalidate")
+          .get()
+          .build()
+        val (statusCode, body) = httpClient.newCall(request).awaitResponseBody()
+        if (statusCode in 200..299 && !body.isNullOrBlank()) {
+          val parsed = parseEspnMatchSummaryJson(body, match, code)
+          return@withContext Result.success(parsed)
+        }
+        lastError = IllegalStateException("تعذر جلب إحصائيات المباراة ($statusCode)")
+      } catch (e: Exception) {
+        lastError = e
+        Log.w(TAG, "Failed fetching match summary for ${match.id} in $code", e)
+      }
+    }
+    Result.failure(IllegalStateException(toFriendlyError(lastError ?: IllegalStateException("تعذر جلب الإحصائيات"))))
+  }
+
+  private fun translateStatLabelAr(name: String, fallbackLabel: String): String {
+    return when (name.lowercase(Locale.US)) {
+      "possessionpct" -> "الاستحواذ %"
+      "totalshots" -> "إجمالي التسديدات"
+      "shotsontarget" -> "تسديدات على المرمى"
+      "foulscommitted" -> "الأخطاء المرتكبة"
+      "woncorners" -> "الركنيات"
+      "yellowcards" -> "بطاقات صفراء"
+      "redcards" -> "بطاقات حمراء"
+      "offsides" -> "التسلل"
+      "saves" -> "التصديات"
+      "totalgoals" -> "إجمالي الأهداف"
+      "goalsconceded" -> "أهداف مستقبلة"
+      "goaldifference" -> "فارق الأهداف"
+      "goalassists" -> "التمريرات الحاسمة"
+      "accuratepasses" -> "تمريرات صحيحة"
+      "totalpasses" -> "إجمالي التمريرات"
+      "passpct" -> "دقة التمرير %"
+      "tackles" -> "التدخلات"
+      "interceptions" -> "الاعتراضات"
+      else -> fallbackLabel.ifBlank { name }
+    }
+  }
+
+  internal fun parseEspnMatchSummaryJson(
+    jsonStr: String,
+    match: FootballMatchItem,
+    leagueCode: String
+  ): FootballMatchDetails {
+    val root = JSONObject(jsonStr)
+    val venueName = root.optJSONObject("gameInfo")
+      ?.optJSONObject("venue")
+      ?.optString("fullName", "")
+      ?.trim()
+      .orEmpty()
+
+    // 1. Boxscore team statistics
+    val statsList = mutableListOf<FootballStatComparison>()
+    val boxTeams = root.optJSONObject("boxscore")?.optJSONArray("teams")
+    if (boxTeams != null && boxTeams.length() >= 2) {
+      var homeTeamObj = boxTeams.optJSONObject(0)
+      var awayTeamObj = boxTeams.optJSONObject(1)
+      for (i in 0 until boxTeams.length()) {
+        val obj = boxTeams.optJSONObject(i) ?: continue
+        val tName = obj.optJSONObject("team")?.optString("displayName", "").orEmpty()
+        when (obj.optString("homeAway", "").lowercase(Locale.US)) {
+          "home" -> homeTeamObj = obj
+          "away" -> awayTeamObj = obj
+          else -> {
+            if (match.homeTeam.isNotBlank() && areSameTeam(tName, match.homeTeam)) homeTeamObj = obj
+            else if (match.awayTeam.isNotBlank() && areSameTeam(tName, match.awayTeam)) awayTeamObj = obj
+          }
+        }
+      }
+      val homeStats = mutableMapOf<String, Pair<String, String>>() // name -> (label, value)
+      val awayStats = mutableMapOf<String, Pair<String, String>>()
+      val homeOrder = mutableListOf<String>()
+
+      val hArr = homeTeamObj?.optJSONArray("statistics")
+      if (hArr != null) {
+        for (i in 0 until hArr.length()) {
+          val s = hArr.optJSONObject(i) ?: continue
+          val name = s.optString("name", "").trim()
+          val label = s.optString("label", "").trim()
+          val value = s.optString("displayValue", "").trim()
+          if (name.isNotBlank() && value.isNotBlank()) {
+            homeStats[name] = label to value
+            homeOrder.add(name)
+          }
+        }
+      }
+      val aArr = awayTeamObj?.optJSONArray("statistics")
+      if (aArr != null) {
+        for (i in 0 until aArr.length()) {
+          val s = aArr.optJSONObject(i) ?: continue
+          val name = s.optString("name", "").trim()
+          val label = s.optString("label", "").trim()
+          val value = s.optString("displayValue", "").trim()
+          if (name.isNotBlank() && value.isNotBlank()) {
+            awayStats[name] = label to value
+          }
+        }
+      }
+      for (name in homeOrder) {
+        val (hLabel, hVal) = homeStats[name] ?: continue
+        val (_, aVal) = awayStats[name] ?: continue
+        val hNum = hVal.replace("%", "").trim().toFloatOrNull()?.let { kotlin.math.abs(it) } ?: 0f
+        val aNum = aVal.replace("%", "").trim().toFloatOrNull()?.let { kotlin.math.abs(it) } ?: 0f
+        val ratio = if (hNum + aNum > 0f) hNum / (hNum + aNum) else 0.5f
+        statsList.add(
+          FootballStatComparison(
+            labelAr = translateStatLabelAr(name, hLabel),
+            homeValue = hVal,
+            awayValue = aVal,
+            homeRatio = ratio.coerceIn(0f, 1f)
+          )
+        )
+      }
+    }
+
+    // 2. Head-to-Head past matches (seasonseries)
+    val h2hMatches = mutableListOf<FootballH2HMatch>()
+    var homeWins = 0
+    var draws = 0
+    var awayWins = 0
+    var h2hSummaryAr = ""
+    val seriesArr = root.optJSONArray("seasonseries")
+    if (seriesArr != null && seriesArr.length() > 0) {
+      var targetSeries = seriesArr.optJSONObject(0)
+      for (i in 0 until seriesArr.length()) {
+        val s = seriesArr.optJSONObject(i) ?: continue
+        if (s.optString("type", "").equals("head-to-head", ignoreCase = true)) {
+          targetSeries = s
+          break
+        }
+      }
+      val eventsArr = targetSeries?.optJSONArray("events")
+      if (eventsArr != null) {
+        for (i in 0 until eventsArr.length()) {
+          val ev = eventsArr.optJSONObject(i) ?: continue
+          val comps = ev.optJSONArray("competitors") ?: continue
+          if (comps.length() < 2) continue
+          var hComp = comps.optJSONObject(0)
+          var aComp = comps.optJSONObject(1)
+          for (c in 0 until comps.length()) {
+            val obj = comps.optJSONObject(c) ?: continue
+            when (obj.optString("homeAway", "").lowercase(Locale.US)) {
+              "home" -> hComp = obj
+              "away" -> aComp = obj
+            }
+          }
+          if (hComp == null || aComp == null) continue
+          val hName = hComp.optJSONObject("team")?.optString("displayName", "")?.trim().orEmpty()
+          val aName = aComp.optJSONObject("team")?.optString("displayName", "")?.trim().orEmpty()
+          val hScore = hComp.optString("score", "0").toIntOrNull() ?: 0
+          val aScore = aComp.optString("score", "0").toIntOrNull() ?: 0
+          val hWon = hComp.optBoolean("winner", hScore > aScore)
+          val aWon = aComp.optBoolean("winner", aScore > hScore)
+          val dateRaw = ev.optString("date", "").take(10)
+          val compName = ev.optString("competitionName", "").trim()
+
+          h2hMatches.add(
+            FootballH2HMatch(
+              dateLabel = dateRaw,
+              competition = compName,
+              homeTeam = hName,
+              awayTeam = aName,
+              homeScore = hScore,
+              awayScore = aScore,
+              homeWon = hWon,
+              awayWon = aWon
+            )
+          )
+
+          when {
+            !hWon && !aWon && hScore == aScore -> draws++
+            hWon && areSameTeam(hName, match.homeTeam) -> homeWins++
+            aWon && areSameTeam(aName, match.homeTeam) -> homeWins++
+            hWon && areSameTeam(hName, match.awayTeam) -> awayWins++
+            aWon && areSameTeam(aName, match.awayTeam) -> awayWins++
+            hWon -> homeWins++
+            aWon -> awayWins++
+            else -> draws++
+          }
+        }
+      }
+      if (h2hMatches.isNotEmpty()) {
+        h2hSummaryAr = "آخر ${h2hMatches.size} مواجهات: ${match.homeTeam} ($homeWins) • تعادل ($draws) • ${match.awayTeam} ($awayWins)"
+      }
+    }
+
+    // 3. Last 5 games form for each team
+    val homeForm = mutableListOf<FootballRecentFormMatch>()
+    val awayForm = mutableListOf<FootballRecentFormMatch>()
+    val lastFiveArr = root.optJSONArray("lastFiveGames")
+    if (lastFiveArr != null) {
+      for (i in 0 until lastFiveArr.length()) {
+        val group = lastFiveArr.optJSONObject(i) ?: continue
+        val teamName = group.optJSONObject("team")?.optString("displayName", "").orEmpty()
+        val targetList = when {
+          match.homeTeam.isNotBlank() && areSameTeam(teamName, match.homeTeam) -> homeForm
+          match.awayTeam.isNotBlank() && areSameTeam(teamName, match.awayTeam) -> awayForm
+          i == 0 -> homeForm
+          else -> awayForm
+        }
+        val evArr = group.optJSONArray("events") ?: continue
+        for (e in 0 until evArr.length()) {
+          val ev = evArr.optJSONObject(e) ?: continue
+          targetList.add(
+            FootballRecentFormMatch(
+              dateLabel = ev.optString("gameDate", "").take(10),
+              opponent = ev.optJSONObject("opponent")?.optString("displayName", "")?.trim().orEmpty(),
+              score = ev.optString("score", "").trim(),
+              result = ev.optString("gameResult", "").trim().uppercase(Locale.US),
+              isHome = ev.optString("atVs", "vs").trim() != "@",
+              leagueName = ev.optString("leagueName", "").trim()
+            )
+          )
+        }
+      }
+    }
+
+    return FootballMatchDetails(
+      matchId = match.id,
+      leagueCode = leagueCode,
+      venueName = venueName,
+      stats = statsList,
+      h2hSummaryAr = h2hSummaryAr,
+      homeWins = homeWins,
+      draws = draws,
+      awayWins = awayWins,
+      h2hMatches = h2hMatches,
+      homeForm = homeForm,
+      awayForm = awayForm
+    )
+  }
+
   internal fun mergeFavoriteMatchesFromAll(
     primaryMatches: List<FootballMatchItem>,
     allMatches: List<FootballMatchItem>,
@@ -391,6 +646,15 @@ object FootballRepository {
         } else {
           leagueNameAr
         }
+        val eventLeagueSlug = (ev.optJSONObject("league") ?: comp.optJSONObject("league"))
+          ?.optString("slug", "")
+          ?.trim()
+          .orEmpty()
+        val itemLeagueCode = when {
+          leagueCode != FootballLeague.ALL.code -> leagueCode
+          eventLeagueSlug.isNotBlank() -> eventLeagueSlug
+          else -> FootballLeague.entries.firstOrNull { it.labelAr == itemLeagueLabel }?.code.orEmpty()
+        }
         parsed.add(
           FootballMatchItem(
             id = id,
@@ -410,7 +674,8 @@ object FootballRepository {
             clockSeconds = parsedServerClock,
             serverClockSeconds = parsedServerClock,
             isStoppageTime = isStoppage,
-            kickoffTimeMs = kickoffMs
+            kickoffTimeMs = kickoffMs,
+            leagueCode = itemLeagueCode
           )
         )
       }

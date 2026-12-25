@@ -5828,6 +5828,7 @@ private fun FeaturesHubCard(
         var showTeamSuggestions by remember { mutableStateOf(false) }
         var teamActionFeedback by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
         var inspectedFavoriteTeam by remember { mutableStateOf<String?>(null) }
+        var selectedStatsMatch by remember { mutableStateOf<com.example.island.FootballMatchItem?>(null) }
         val teamSuggestions = remember(favoriteTeamDraft, footballState.matches, discoveredTeamMedia) {
           FootballRepository.suggestTeams(
             query = favoriteTeamDraft,
@@ -6212,12 +6213,34 @@ private fun FeaturesHubCard(
                   overflow = TextOverflow.Ellipsis
                 )
               }
-              Text(
-                text = "كبسولة ←",
-                color = detailColor,
-                fontSize = 10.5.sp,
-                fontWeight = FontWeight.ExtraBold
-              )
+              Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+              ) {
+                Text(
+                  text = "كبسولة ←",
+                  color = detailColor,
+                  fontSize = 10.5.sp,
+                  fontWeight = FontWeight.ExtraBold
+                )
+                if (liveMatch != null) {
+                  Box(
+                    modifier = Modifier
+                      .clip(RoundedCornerShape(7.dp))
+                      .background(PalettePrimary.copy(alpha = 0.18f))
+                      .border(1.dp, PalettePrimary.copy(alpha = 0.45f), RoundedCornerShape(7.dp))
+                      .clickable { selectedStatsMatch = liveMatch }
+                      .padding(horizontal = 7.dp, vertical = 2.dp)
+                  ) {
+                    Text(
+                      text = "إحصائيات",
+                      color = PalettePrimary,
+                      fontSize = 9.5.sp,
+                      fontWeight = FontWeight.Bold
+                    )
+                  }
+                }
+              }
             }
           }
 
@@ -6276,6 +6299,87 @@ private fun FeaturesHubCard(
           ) {
             Text("عرض بالكبسولة", color = PaletteSuccess, fontSize = 11.sp, fontWeight = FontWeight.Bold)
           }
+        }
+
+        // Compact Match List — tap any match to view stats, H2H history & recent form
+        if (footballState.matches.isNotEmpty()) {
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+              text = "مباريات اليوم (اضغط لعرض الإحصائيات والمواجهات):",
+              color = TextSecondary,
+              fontSize = 10.5.sp,
+              fontWeight = FontWeight.SemiBold
+            )
+            footballState.matches.take(6).forEach { match ->
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .clip(RoundedCornerShape(10.dp))
+                  .background(DarkSurface)
+                  .border(1.dp, DarkSurfaceBorder, RoundedCornerShape(10.dp))
+                  .clickable { selectedStatsMatch = match }
+                  .padding(horizontal = 10.dp, vertical = 7.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Row(
+                  modifier = Modifier.weight(1f),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                  TeamCrestBadge(
+                    logoUrl = match.homeLogoUrl,
+                    teamName = match.homeTeam,
+                    abbrev = match.homeAbbrev,
+                    accentColor = PaletteSuccess,
+                    size = 20.dp
+                  )
+                  Text(
+                    text = "${match.homeTeam} × ${match.awayTeam}",
+                    color = TextPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                  )
+                  TeamCrestBadge(
+                    logoUrl = match.awayLogoUrl,
+                    teamName = match.awayTeam,
+                    abbrev = match.awayAbbrev,
+                    accentColor = PalettePrimary,
+                    size = 20.dp
+                  )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                val badgeText = when {
+                  match.isLive && !match.isFinished -> "${match.homeScore}-${match.awayScore} • ${match.formattedLiveTime()}"
+                  match.isFinished -> "${match.homeScore}-${match.awayScore} • انتهت"
+                  else -> match.minuteOrStatus.ifBlank { "إحصائيات" }
+                }
+                val badgeColor = when {
+                  match.isLive && !match.isFinished -> PaletteSuccess
+                  match.isFinished -> TextSecondary
+                  else -> PalettePrimary
+                }
+                Text(
+                  text = badgeText,
+                  color = badgeColor,
+                  fontSize = 10.sp,
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 1
+                )
+              }
+            }
+          }
+        }
+
+        selectedStatsMatch?.let { match ->
+          MatchStatsDialog(
+            match = match,
+            fallbackLeagueCode = settings.footballLeagueCode,
+            onDismiss = { selectedStatsMatch = null }
+          )
         }
       }
 

@@ -409,7 +409,8 @@ data class FootballMatchItem(
   val serverClockSeconds: Int = -1,
   val isStoppageTime: Boolean = false,
   val kickoffTimeMs: Long = -1L,
-  val isPreMatchSoon: Boolean = false
+  val isPreMatchSoon: Boolean = false,
+  val leagueCode: String = ""
 ) {
   fun formattedLiveTime(): String {
     if (matchPhase == FootballMatchPhase.LIVE_PLAY && clockSeconds >= 0 && !isStoppageTime) {
