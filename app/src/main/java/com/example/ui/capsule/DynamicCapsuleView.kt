@@ -4165,7 +4165,8 @@ fun ExpandedDynamicContent(
           onSelectLeague = { leagueCode ->
             onHaptic()
             IslandStateManager.selectFootballLeague(context, leagueCode)
-          }
+          },
+          horizontalControlTracker = horizontalControlTracker
         )
       }
       IslandActiveCard.PRAYER -> {
@@ -4277,7 +4278,7 @@ class HorizontalControlGestureTracker {
   }
 }
 
-private fun Modifier.protectHorizontalControlGesture(
+internal fun Modifier.protectHorizontalControlGesture(
   tracker: HorizontalControlGestureTracker?,
   enabled: Boolean = true
 ): Modifier {

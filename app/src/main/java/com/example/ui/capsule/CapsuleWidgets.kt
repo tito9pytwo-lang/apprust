@@ -2215,7 +2215,8 @@ fun ExpandedFootballView(
   onPrevMatch: () -> Unit,
   onNextMatch: () -> Unit,
   onRefresh: () -> Unit,
-  onSelectLeague: (String) -> Unit = {}
+  onSelectLeague: (String) -> Unit = {},
+  horizontalControlTracker: HorizontalControlGestureTracker? = null
 ) {
   val match = footballState.currentMatch
   val scopedEvent = scopeEventToMatch(footballState.activeEvent, match?.id)
@@ -2364,6 +2365,7 @@ fun ExpandedFootballView(
         modifier = Modifier
           .fillMaxWidth()
           .testTag("football_league_picker_row")
+          .protectHorizontalControlGesture(horizontalControlTracker, enabled = showLeaguePicker)
           .horizontalScroll(rememberScrollState())
           .padding(vertical = 2.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
