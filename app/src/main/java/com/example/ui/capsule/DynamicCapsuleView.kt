@@ -4161,6 +4161,10 @@ fun ExpandedDynamicContent(
           onRefresh = {
             onHaptic()
             IslandStateManager.refreshFootballScores(context, showAlertBanner = false, forceRefresh = true)
+          },
+          onSelectLeague = { leagueCode ->
+            onHaptic()
+            IslandStateManager.selectFootballLeague(context, leagueCode)
           }
         )
       }

@@ -30,6 +30,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,6 +44,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -69,6 +71,8 @@ import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.FreeBreakfast
 import androidx.compose.material.icons.filled.Grain
 import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Mosque
 import androidx.compose.material.icons.filled.NightsStay
@@ -128,6 +132,7 @@ import coil.request.ImageRequest
 import com.example.island.BatteryState
 import com.example.island.BluetoothState
 import com.example.island.CompassState
+import com.example.island.FootballLeague
 import com.example.island.DeliveryState
 import com.example.island.FocusState
 import com.example.island.FootballEventType
@@ -2209,11 +2214,13 @@ fun ExpandedFootballView(
   footballState: FootballState,
   onPrevMatch: () -> Unit,
   onNextMatch: () -> Unit,
-  onRefresh: () -> Unit
+  onRefresh: () -> Unit,
+  onSelectLeague: (String) -> Unit = {}
 ) {
   val match = footballState.currentMatch
   val scopedEvent = scopeEventToMatch(footballState.activeEvent, match?.id)
   val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+  var showLeaguePicker by remember { mutableStateOf(false) }
   val pitchGreen = RealmeGreen
   val liveColor = Color(0xFFFF453A)
   val goalGold = Color(0xFFFFD60A)
@@ -2277,7 +2284,7 @@ fun ExpandedFootballView(
       .padding(vertical = 2.dp),
     verticalArrangement = Arrangement.spacedBy(8.dp)
   ) {
-    // Top bar: League badge + Live/Match count + Refresh button
+    // Top bar: Interactive League Switcher Pill + Live/Match count + Refresh button
     Row(
       modifier = Modifier.fillMaxWidth(),
       verticalAlignment = Alignment.CenterVertically,
@@ -2288,16 +2295,37 @@ fun ExpandedFootballView(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
       ) {
-        Icon(Icons.Default.SportsSoccer, contentDescription = null, tint = pitchGreen, modifier = Modifier.size(16.dp))
-        Text(
-          text = footballState.leagueNameAr,
-          color = pitchGreen,
-          fontSize = 12.sp,
-          fontWeight = FontWeight.ExtraBold,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-          modifier = Modifier.weight(1f, fill = false)
-        )
+        Row(
+          modifier = Modifier
+            .testTag("football_league_switcher_pill")
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (showLeaguePicker) pitchGreen.copy(alpha = 0.22f) else pitchGreen.copy(alpha = 0.12f))
+            .border(
+              width = 1.dp,
+              color = if (showLeaguePicker) pitchGreen else pitchGreen.copy(alpha = 0.40f),
+              shape = RoundedCornerShape(10.dp)
+            )
+            .clickable { showLeaguePicker = !showLeaguePicker }
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+          Icon(Icons.Default.SportsSoccer, contentDescription = null, tint = pitchGreen, modifier = Modifier.size(14.dp))
+          Text(
+            text = footballState.leagueNameAr,
+            color = pitchGreen,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.ExtraBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+          )
+          Icon(
+            imageVector = if (showLeaguePicker) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+            contentDescription = "تبديل البطولة",
+            tint = pitchGreen,
+            modifier = Modifier.size(15.dp)
+          )
+        }
         if (footballState.matches.size > 1) {
           Text(
             text = "(${footballState.selectedIndex + 1}/${footballState.matches.size})",
@@ -2323,6 +2351,52 @@ fun ExpandedFootballView(
           tint = TextPrimary,
           modifier = Modifier.size(16.dp)
         )
+      }
+    }
+
+    // Expandable quick league & tournament switcher row
+    AnimatedVisibility(
+      visible = showLeaguePicker,
+      enter = fadeIn(tween(180)) + expandVertically(tween(200)),
+      exit = fadeOut(tween(140)) + shrinkVertically(tween(160))
+    ) {
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .testTag("football_league_picker_row")
+          .horizontalScroll(rememberScrollState())
+          .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        FootballLeague.entries.forEach { league ->
+          val isSelected = footballState.leagueCode == league.code
+          Box(
+            modifier = Modifier
+              .clip(RoundedCornerShape(9.dp))
+              .background(if (isSelected) pitchGreen.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.08f))
+              .border(
+                width = 1.dp,
+                color = if (isSelected) pitchGreen else Color.White.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(9.dp)
+              )
+              .clickable {
+                showLeaguePicker = false
+                if (!isSelected) {
+                  onSelectLeague(league.code)
+                }
+              }
+              .padding(horizontal = 10.dp, vertical = 5.dp)
+          ) {
+            Text(
+              text = league.labelAr,
+              color = if (isSelected) pitchGreen else TextPrimary,
+              fontSize = 10.5.sp,
+              fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.Medium,
+              maxLines = 1
+            )
+          }
+        }
       }
     }
 
