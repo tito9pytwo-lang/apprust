@@ -3588,6 +3588,7 @@ fun ExpandedDynamicContent(
         modifier = Modifier
           .weight(1f)
           .onSizeChanged { tabViewportWidthPx = it.width }
+          .protectHorizontalControlGesture(horizontalControlTracker)
           .horizontalScroll(tabRowScrollState),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -5991,6 +5992,7 @@ fun ExpandedQuickControlsView(
     Row(
       modifier = Modifier
         .fillMaxWidth()
+        .protectHorizontalControlGesture(horizontalControlTracker)
         .horizontalScroll(rememberScrollState())
         .padding(top = 3.dp),
       horizontalArrangement = Arrangement.spacedBy(6.dp)
